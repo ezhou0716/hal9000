@@ -7,6 +7,7 @@ const ExteriorHud = dynamic(() => import("@/components/ExteriorHud"), { ssr: fal
 const PartCaption = dynamic(() => import("@/components/PartCaption"), { ssr: false });
 const HalAlertHud = dynamic(() => import("@/components/HalAlertHud"), { ssr: false });
 const EmergencyFlash = dynamic(() => import("@/components/EmergencyFlash"), { ssr: false });
+const ProcedureProgressHud = dynamic(() => import("@/components/ProcedureProgressHud"), { ssr: false });
 
 export default function Exterior() {
   return (
@@ -16,6 +17,7 @@ export default function Exterior() {
       <PartCaption />
       <HalAlertHud />
       <EmergencyFlash />
+      <ProcedureProgressHud />
     </div>
   );
 }

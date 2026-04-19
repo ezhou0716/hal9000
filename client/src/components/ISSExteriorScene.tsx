@@ -74,30 +74,59 @@ const FRAGMENT_SHADER = `
 // Risk levels the scene can render. Matches the ORA severity enum
 // but kept inline to avoid an import cycle with the hook layer.
 // "none" is the default (no alert focus) → neutral blue.
-type HighlightRisk = "none" | "advisory" | "caution" | "warning" | "emergency";
+// "mitigated" is the post-emergency state — modules glow green to
+// indicate the threat has been contained but the section is damaged.
+type HighlightRisk =
+  | "none" | "advisory" | "caution" | "warning" | "emergency" | "mitigated";
 
 const RISKY = new Set<HighlightRisk>(["warning", "emergency"]);
 
 function isHighlightRisk(v: string | null): v is HighlightRisk {
-  return v === "advisory" || v === "caution" || v === "warning" || v === "emergency";
+  return (
+    v === "advisory" ||
+    v === "caution" ||
+    v === "warning" ||
+    v === "emergency" ||
+    v === "mitigated"
+  );
 }
 
 function makeMaterial(highlighted: boolean, risk: HighlightRisk = "none"): THREE.ShaderMaterial {
-  // Risky highlights swap the Fresnel palette to warm-red so the
-  // part itself communicates threat, not just the HUD banner. The
-  // rest of the material (transparent + depthWrite=false) is
-  // untouched — the rotation flicker is accepted as hologram
-  // character per the Apr 19 testing session.
   const risky = highlighted && RISKY.has(risk);
-  const baseColor = risky
-    ? new THREE.Color(1.0, 0.47, 0.31)  // rgb(255,120,80) — HAL visualizer ring
-    : new THREE.Color(0x72b8e0);
-  const rimColor = risky
-    ? new THREE.Color(3.0, 1.2, 0.4)     // warm-red bloom
-    : highlighted
-      ? new THREE.Color(2.4, 2.8, 3.0)
-      : new THREE.Color(0xdcf0f8);
+  const mitigated = highlighted && risk === "mitigated";
+  // Palette priority: mitigated (green, post-emergency) → risky (warm
+  // red) → highlighted plain (cool white) → unhighlighted (default blue).
+  // Mitigated palette: muted purple, tone-matched to the default
+  // blue (similar luminance) so it reads as "calm/contained", not
+  // "still glowing alert". Bloom values stay at/below 1.0 so the
+  // post-emergency state doesn't overpower the rest of the scene.
+  const baseColor = mitigated
+    ? new THREE.Color(0.55, 0.42, 0.78)
+    : risky
+      ? new THREE.Color(1.0, 0.47, 0.31)  // rgb(255,120,80) — HAL visualizer ring
+      : new THREE.Color(0x72b8e0);
+  const rimColor = mitigated
+    ? new THREE.Color(0.85, 0.7, 1.1)
+    : risky
+      ? new THREE.Color(3.0, 1.2, 0.4)    // warm-red bloom
+      : highlighted
+        ? new THREE.Color(2.4, 2.8, 3.0)
+        : new THREE.Color(0xdcf0f8);
 
+  // Hologram transparency via alpha-to-coverage instead of classic
+  // alpha blending. Classic transparency requires depth-sorting all
+  // transparent fragments back-to-front each frame; near-coplanar
+  // ISS geometry has tied sort keys, so the per-frame sort order
+  // flips during rotation and visible blank squares appear where the
+  // back-faces won the tie. Switching to alphaToCoverage:
+  //   * `transparent: false` + `depthWrite: true` → stable z-buffer,
+  //     no back-to-front sort needed.
+  //   * `alphaToCoverage: true` → the GPU dithers alpha across MSAA
+  //     samples instead of blending. With ~8 MSAA samples (default in
+  //     @react-three/postprocessing's EffectComposer) plus mipmap
+  //     bloom, the result reads smooth, not stippled.
+  // Tradeoff: extreme close-ups can look subtly granular. Acceptable
+  // because it eliminates the "black square" artifact entirely.
   return new THREE.ShaderMaterial({
     uniforms: {
       baseColor: { value: baseColor },
@@ -109,8 +138,9 @@ function makeMaterial(highlighted: boolean, risk: HighlightRisk = "none"): THREE
     vertexShader: VERTEX_SHADER,
     fragmentShader: FRAGMENT_SHADER,
     side: THREE.FrontSide,
-    transparent: true,
-    depthWrite: false,
+    transparent: false,
+    depthWrite: true,
+    alphaToCoverage: true,
   });
 }
 
@@ -369,9 +399,17 @@ function HologramModel({
             <DraggableCaption
               offset={captionOffset}
               onOffsetChange={setCaptionOffset}
-              kind={SHIP_PARTS[highlight].kind}
+              kind={
+                risk === "mitigated"
+                  ? "Damaged Habitat"
+                  : SHIP_PARTS[highlight].kind
+              }
               name={SHIP_PARTS[highlight].displayName}
-              description={SHIP_PARTS[highlight].description}
+              description={
+                risk === "mitigated"
+                  ? "Hull breach contained. Destiny laboratory isolated from cabin. Atmospheric integrity restored."
+                  : SHIP_PARTS[highlight].description
+              }
               onClose={() => router.push("/exterior")}
             />
           </div>
@@ -391,7 +429,13 @@ export default function ISSExteriorScene() {
   const risk: HighlightRisk = isHighlightRisk(riskRaw) ? riskRaw : "none";
 
   return (
-    <Canvas camera={{ position: [0, 0, 30], fov: 50, near: 0.1, far: 1000 }}>
+    <Canvas
+      camera={{ position: [0, 0, 30], fov: 50, near: 0.1, far: 1000 }}
+      // antialias: true is necessary for alphaToCoverage on the
+      // hologram material — without MSAA samples to dither alpha
+      // across, the transparency would collapse to fully opaque.
+      gl={{ antialias: true }}
+    >
       <color attach="background" args={["#000000"]} />
       <Stars
         radius={400}
@@ -406,7 +450,10 @@ export default function ISSExteriorScene() {
         <HologramModel highlight={highlight} risk={risk} />
       </Suspense>
       <OrbitControls enableZoom enableDamping makeDefault />
-      <EffectComposer>
+      {/* multisampling explicitly maxed at 8 so the EffectComposer's
+          render target carries enough MSAA samples for the hologram's
+          alphaToCoverage to read smooth (not stippled) at any zoom. */}
+      <EffectComposer multisampling={8}>
         <Bloom
           intensity={1.4}
           luminanceThreshold={0.15}

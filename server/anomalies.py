@@ -62,6 +62,14 @@ def _slow_o2_leak(params: ShipParams, kwargs: dict) -> None:
     params.leak_rate_kg_s = dp_pa_s * 916.0 * m_air / (8.314 * 295.0)
 
 
+def _apply_slow_o2_leak_state(state: ShipState, kwargs: dict) -> None:
+    # Place a crew member in the breach module so HAL's seal_breach
+    # orchestrator has someone to verbally evacuate. Set
+    # with_crew_in_breach=False on inject to opt out (test/quiet rehearsal).
+    if kwargs.get("with_crew_in_breach", True) and "samarjit" in state.crew_location:
+        state.crew_location["samarjit"] = "destiny"
+
+
 def _cdra_regen_fail(params: ShipParams, kwargs: dict) -> None:
     # Valve fault → one bed saturates (efficiency → 0) AND regen-bed
     # backflow dumps accumulated CO2 into the cabin (`cdra_bleed_kg_s`).
@@ -168,6 +176,10 @@ def inject(state: ShipState, name: str, kwargs: dict | None = None) -> AnomalySp
     # CMG saturation mutates state directly (see _apply_cmg_saturation).
     if name == "cmg_saturation":
         _apply_cmg_saturation(state, kwargs)
+    # slow_o2_leak places a crew member in the breach module so the
+    # seal_breach orchestrator's crew-verification step has drama.
+    if name == "slow_o2_leak":
+        _apply_slow_o2_leak_state(state, kwargs)
     if name not in state.active_anomalies:
         state.active_anomalies.append(name)
     return spec

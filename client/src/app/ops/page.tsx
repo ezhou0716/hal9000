@@ -73,11 +73,8 @@ const CLASS_1_SCENARIOS = [
     label: "Rapid Depress",
     subtext: "Hull breach / rapid cabin P drop",
     text: (
-      "PRIORITY ALERT. Cabin pressure is dropping rapidly. " +
-      "Commander, close all hatches immediately and don emergency " +
-      "oxygen. We may have a hull breach. " +
-      "Would you like me to highlight the main modules on the " +
-      "exterior view?"
+      "Priority alert. Hull breach detected in the Destiny laboratory. " +
+      "Commander, don emergency oxygen."
     ),
     stateChange: {
       anomaly: "slow_o2_leak",
@@ -177,10 +174,13 @@ export default function OpsConsole() {
 
   // Muted + non-navigating subscription — operator only wants the
   // alert history, not the audio (audience browser plays) or scene
-  // hijack (operator isn't viewing the scene).
+  // hijack (operator isn't viewing the scene). dispatchDirectives:
+  // false stops the orchestrator's set_view / navigate_to alerts
+  // from yanking the /ops tab into the audience scene.
   const { alertHistory } = useHalAlerts({
     autoFocus: false,
     mute: true,
+    dispatchDirectives: false,
     historyLimit: 50,
   });
 
@@ -261,7 +261,9 @@ export default function OpsConsole() {
     setChatTurns((prev) => [...prev, userTurn]);
     setChatInput("");
     try {
-      const r = await fetch(`${server}/api/text`, {
+      // bypass_demo=1 — operator chat must NOT consume demo script steps.
+      // The script pointer is for the audience-facing voice flow only.
+      const r = await fetch(`${server}/api/text?bypass_demo=1`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ text }),
@@ -352,11 +354,25 @@ export default function OpsConsole() {
                   key={s.name}
                   disabled={busy}
                   onClick={async () => {
-                    // Two calls in parallel: (1) mutate physics sim
-                    // so telemetry matches the alert; (2) broadcast
-                    // the canned alert. Sequential would be fine but
-                    // parallel shaves ~150 ms off the click → alert
-                    // latency on a slow network.
+                    // rapid_depress goes through the combined endpoint
+                    // — inject + canned alert + ~6 s delay + scheduled
+                    // seal_breach orchestrator. Audience sees the full
+                    // emergency arc end-to-end with zero LLM gating.
+                    if (s.name === "rapid_depress") {
+                      await post("/api/debug/inject_and_orchestrate", {
+                        anomaly: s.stateChange.anomaly,
+                        params: s.stateChange.params,
+                        alert_name: s.name,
+                        alert_severity: "emergency",
+                        alert_module: s.module,
+                        alert_text: s.text,
+                        delay_s: 6.0,
+                      });
+                      return;
+                    }
+                    // Other Class 1 scenarios still rely on the
+                    // existing inject + fire_alert pair (no
+                    // orchestrator yet for fire / NH3 / O2 depletion).
                     await Promise.all([
                       post("/api/debug/inject", {
                         anomaly: s.stateChange.anomaly,

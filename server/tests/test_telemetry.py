@@ -196,3 +196,53 @@ def test_telemetry_block_lists_active_anomalies():
     block = build_telemetry_block(s)
     assert "Active anomaly modifiers" in block
     assert "cdra_regen_fail" in block
+
+
+# ---- crew location -------------------------------------------------
+
+
+def test_crew_location_defaults_everyone_in_tranquility():
+    s = ShipState.nominal()
+    assert s.crew_location == {
+        "armaan":   "tranquility",
+        "ethan":    "tranquility",
+        "samarjit": "tranquility",
+    }
+
+
+def test_telemetry_block_renders_crew_positions():
+    s = ShipState.nominal()
+    block = build_telemetry_block(s)
+    assert "Crew positions" in block
+    assert "armaan=tranquility" in block
+    assert "samarjit=tranquility" in block
+
+
+def test_slow_o2_leak_places_samarjit_in_destiny_by_default():
+    s = ShipState.nominal()
+    anomalies_lib.inject(s, "slow_o2_leak", {"kpa_per_min": 0.2})
+    assert s.crew_location["samarjit"] == "destiny"
+    # Other crew unaffected — default safe haven.
+    assert s.crew_location["armaan"] == "tranquility"
+    assert s.crew_location["ethan"] == "tranquility"
+
+
+def test_slow_o2_leak_with_crew_in_breach_false_keeps_crew_safe():
+    s = ShipState.nominal()
+    anomalies_lib.inject(
+        s, "slow_o2_leak",
+        {"kpa_per_min": 0.2, "with_crew_in_breach": False},
+    )
+    assert s.crew_location["samarjit"] == "tranquility"
+
+
+def test_reset_to_nominal_restores_crew_location():
+    s = ShipState.nominal()
+    s.crew_location["samarjit"] = "destiny"
+    s.crew_location["ethan"] = "kibo_jpm"
+    s.reset_to_nominal()
+    assert s.crew_location == {
+        "armaan":   "tranquility",
+        "ethan":    "tranquility",
+        "samarjit": "tranquility",
+    }

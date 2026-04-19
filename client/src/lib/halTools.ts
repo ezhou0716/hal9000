@@ -18,9 +18,13 @@ export type ClientDirective = {
 type Handler = (args: Record<string, unknown>, ctx: ClientToolCtx) => void;
 
 // Severities the scene knows how to tint against. Must match the
-// AlertSeverity enum on the server; anything else gets treated as
-// "none" and the default blue Fresnel renders.
-const RISK_VALUES = new Set(["advisory", "caution", "warning", "emergency"]);
+// AlertSeverity enum on the server plus the post-emergency "mitigated"
+// state that fades the affected modules from red to muted purple to
+// indicate the threat has been contained. Anything else gets treated
+// as "none" and the default blue Fresnel renders.
+const RISK_VALUES = new Set([
+  "advisory", "caution", "warning", "emergency", "mitigated",
+]);
 
 /**
  * Read the severity for the URL param.

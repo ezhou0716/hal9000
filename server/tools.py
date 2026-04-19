@@ -85,28 +85,54 @@ def set_alert_broadcaster(broadcaster: Any,
 
 def _execute_procedure_handler(args: dict[str, Any]) -> HandlerReturn:
     """Dispatch an emergency-response procedure into the physics sim.
-    Returns the procedure's confirmation line so HAL speaks the
-    situation-specific ack ("Hatches closed. Cabin is sealed.") rather
-    than the generic ack_template.
 
-    Also fires a low-severity "resolution" broadcast on the SSE
-    stream so the audience UI drops out of emergency mode: banner
-    swaps to the resolution text, module-severity index downgrades
-    (so a subsequent navigation to the same module doesn't still
-    render red), and the scene reflects the new state. The broadcast
-    carries no audio_b64 — HAL already speaks the confirmation via
-    the dispatch ack, so doubling would mean two TTS plays.
+    `seal_breach` is routed through `procedures.seal_breach_orchestrator`
+    — a multi-step async sequence that locates the breach, evacuates
+    crew, seals the hatches, and confirms pressure stable, narrating
+    each step over SSE. The handler returns a brief immediate ack
+    ("Acknowledged. Beginning containment sequence.") so HAL speaks the
+    handoff while the orchestrator runs to completion in the background.
+
+    Other procedures (`recover_cdra`, `isolate_nh3_loop`, etc.) keep the
+    original single-shot behaviour: mutate state, return the
+    procedure's confirmation line, fire a low-severity resolution
+    broadcast over SSE so the audience UI drops out of emergency mode.
+    Their broadcast carries no audio_b64 — HAL already speaks the
+    confirmation via the dispatch ack, so doubling would mean two TTS
+    plays.
     """
     # Imports local to the handler to avoid circular module graph.
-    from procedures import execute as execute_procedure
+    from procedures import execute as execute_procedure, seal_breach_orchestrator
     from ora import AlertPayload
 
     if _ship_state is None:
         raise RuntimeError("physics sim not initialised")
     action = args["action"]
+
+    # seal_breach is the agentic multi-step orchestrator. Schedule it
+    # and hand HAL a brief immediate ack so the response audio plays
+    # ~1 s before the first orchestrator step lands on SSE.
+    if action == "seal_breach":
+        if _alert_broadcaster is not None:
+            try:
+                loop = asyncio.get_event_loop()
+                loop.create_task(seal_breach_orchestrator(
+                    _ship_state,
+                    _alert_broadcaster.broadcast,
+                    _alert_history_cb,
+                ))
+            except RuntimeError:
+                # No running loop (test path) — fall back to sync mutation
+                # so the state still reaches the right terminal value.
+                execute_procedure(_ship_state, action)
+        else:
+            # No broadcaster wired (also test path). Sync fallback.
+            execute_procedure(_ship_state, action)
+        return "Acknowledged. Beginning containment sequence."
+
     ack_text = execute_procedure(_ship_state, action)
 
-    # Fire-and-forget resolution broadcast.
+    # Fire-and-forget resolution broadcast for non-orchestrated procedures.
     if _alert_broadcaster is not None:
         module = _PROCEDURE_MODULES.get(action)
         payload = AlertPayload(

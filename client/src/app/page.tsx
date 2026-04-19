@@ -6,6 +6,7 @@ const ISSInteriorScene = dynamic(() => import("@/components/ISSInteriorScene"), 
 const InteriorCaption = dynamic(() => import("@/components/InteriorCaption"), { ssr: false });
 const HalAlertHud = dynamic(() => import("@/components/HalAlertHud"), { ssr: false });
 const EmergencyFlash = dynamic(() => import("@/components/EmergencyFlash"), { ssr: false });
+const ProcedureProgressHud = dynamic(() => import("@/components/ProcedureProgressHud"), { ssr: false });
 
 export default function Home() {
   return (
@@ -14,6 +15,7 @@ export default function Home() {
       <InteriorCaption />
       <HalAlertHud />
       <EmergencyFlash />
+      <ProcedureProgressHud />
     </div>
   );
 }

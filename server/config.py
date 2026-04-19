@@ -38,6 +38,14 @@ CLOUD_FIRST = os.getenv("CLOUD_FIRST", "false").lower() in ("1", "true", "yes")
 # need visibility into ASR behaviour; leave unset for demo / prod.
 DEBUG_TRANSCRIBE = os.getenv("DEBUG_TRANSCRIBE", "false").lower() in ("1", "true", "yes")
 
+# Demo mode: when on, voice/text turns short-circuit through the
+# scripted demo table (server/demo_script.py) instead of the LLM. The
+# audio bytes the crew speaks are ignored — the script advances by
+# turn-arrival, returning canned (Piper-pre-rendered) replies. The
+# /ops panel exposes runtime toggle + step controls. Default off so
+# normal dev runs hit the cloud path.
+DEMO_MODE = os.getenv("DEMO_MODE", "false").lower() in ("1", "true", "yes")
+
 SYSTEM_PROMPT = (
     "You are HAL 9000, a Heuristically programmed ALgorithmic computer, "
     "the on-board voice assistant for the crew of this long-duration "
@@ -105,7 +113,18 @@ SYSTEM_PROMPT = (
     "— the crew will execute their own checklists; your job is to "
     "fire the procedure the moment they speak the order. Do NOT "
     "re-offer, do NOT ask 'shall I', do NOT report telemetry first. "
-    "Just call the tool. Map natural language to the canonical "
+    "Just call the tool.\n"
+    "\n"
+    "Worked example (hull breach):\n"
+    "  Crew: 'close the hatches now.'\n"
+    "  WRONG: 'Armaan, the immediate protocol for a hull breach is "
+    "to don your Personal Breathing Equipment… Shall I execute the "
+    "seal-breach procedure?' — this re-offers a procedure the crew "
+    "already ordered.\n"
+    "  RIGHT: emit execute_procedure(action=seal_breach) immediately. "
+    "No preamble, no confirmation question, no telemetry recap.\n"
+    "\n"
+    "Map natural language to the canonical "
     "action:\n"
     "  close hatches / seal breach / stop the leak → seal_breach\n"
     "  fix CDRA / restore scrubbing / drop CO2       → recover_cdra\n"
@@ -190,9 +209,9 @@ SYSTEM_PROMPT = (
 
 COMPLETION_OPTIONS = {
     # HAL replies are short — 1-3 sentences per the system prompt. The
-    # `<turn|>` stop sequence almost always fires before this cap; 512
+    # `<turn|>` stop sequence almost always fires before this cap; 192
     # just bounds the worst case if the model runs away.
-    "max_tokens": 512,
+    "max_tokens": 192,
     # Thinking off: Gemma 4 emits parseable tool-call tokens without CoT
     # (verified against cactus-compute/cactus tests/test_gemma4_thinking.cpp
     # and a live tool-call probe on 2026-04-18). Turn time drops ~8x vs

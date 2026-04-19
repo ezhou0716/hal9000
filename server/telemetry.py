@@ -140,6 +140,16 @@ class ShipState:
     # Sim meta
     t_sim_s: float = 0.0
     crew_count: int = 6
+    # Per-crew current module. Keys lowercase first names matching the
+    # SYSTEM_PROMPT manifest; values are interior-area enum values
+    # (interiorAreas.ts mirror). Default = everyone in Tranquility (the
+    # safe-haven node) so most demos don't trigger an evac. The breach
+    # scenario explicitly places someone in danger via anomalies._slow_o2_leak.
+    crew_location: dict[str, str] = field(default_factory=lambda: {
+        "armaan":   "tranquility",
+        "ethan":    "tranquility",
+        "samarjit": "tranquility",
+    })
     params: ShipParams = field(default_factory=ShipParams)
     active_anomalies: list[str] = field(default_factory=list)
 
@@ -175,6 +185,8 @@ class ShipState:
         self.orbit_t_in_phase_s = fresh.orbit_t_in_phase_s
         self.t_sim_s = fresh.t_sim_s
         self.crew_count = fresh.crew_count
+        self.crew_location.clear()
+        self.crew_location.update(fresh.crew_location)
         self.params.reset()
         self.active_anomalies.clear()
 
@@ -342,6 +354,9 @@ def build_telemetry_block(s: ShipState) -> str:
         "",
         f"Orbit phase: {s.orbit_phase.upper()} "
         f"({int(s.orbit_t_in_phase_s)}s elapsed in phase)",
+        "",
+        "Crew positions",
+        "  " + ", ".join(f"{name}={module}" for name, module in s.crew_location.items()),
     ]
     if s.active_anomalies:
         lines += ["", f"Active anomaly modifiers: {', '.join(s.active_anomalies)}"]

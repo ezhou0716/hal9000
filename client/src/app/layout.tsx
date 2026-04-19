@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { EB_Garamond, JetBrains_Mono } from "next/font/google";
 import HalVoice from "@/components/HalVoice";
+import PageNavOverlay from "@/components/PageNavOverlay";
 import "./globals.css";
 
 // Distinct CSS variable names (--font-*-src) let Tailwind's @theme alias
@@ -32,10 +33,12 @@ export default function RootLayout({
     <html
       lang="en"
       className={`${serif.variable} ${mono.variable} h-full antialiased`}
+      suppressHydrationWarning
     >
-      <body className="min-h-full flex flex-col">
+      <body className="min-h-full flex flex-col" suppressHydrationWarning>
         {children}
         <HalVoice />
+        <PageNavOverlay />
       </body>
     </html>
   );

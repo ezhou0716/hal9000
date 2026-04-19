@@ -3,7 +3,10 @@
 import { useEffect, useRef, useState } from "react";
 
 import { defaultServerUrl } from "@/lib/halAudio";
-import { useHalAlerts } from "@/hooks/useHalAlerts";
+import {
+  HAL_ALERT_AUDIO_DONE_EVENT,
+  useHalAlerts,
+} from "@/hooks/useHalAlerts";
 
 
 /**
@@ -141,12 +144,69 @@ function useAlertAge(timestamp: number | null): string | null {
 }
 
 
+// The banner stays at full opacity until HalVoice signals that this
+// alert's audio finished playing — then it fades over FADE_MS. A
+// MAX_HOLD_MS safety net dismisses the banner even if no audio_done
+// arrives (e.g. an alert with no audio_b64, or HalVoice dropped the
+// playback because HAL was mid-conversation).
+const FADE_MS = 800;
+const POST_AUDIO_HOLD_MS = 400;   // brief beat after audio ends
+const MAX_HOLD_MS = 15000;
+
 export default function HalAlertHud() {
   useResetOnHardReload();
   const { lastAlert } = useHalAlerts();
   const age = useAlertAge(lastAlert?.timestamp ?? null);
 
+  // dismissing → start the CSS fade; hidden → fully unmounted.
+  // Tied to HalVoice's audio-done dispatch so the banner stays put
+  // while HAL is speaking the alert line, then fades shortly after.
+  // Re-armed each time a new alert arrives.
+  const [dismissing, setDismissing] = useState(false);
+  const [hidden, setHidden] = useState(false);
+  useEffect(() => {
+    if (!lastAlert) return;
+    setDismissing(false);
+    setHidden(false);
+    let dismissTimer: number | null = null;
+    let hideTimer: number | null = null;
+    const beginDismiss = () => {
+      if (dismissTimer !== null) window.clearTimeout(dismissTimer);
+      if (hideTimer !== null) window.clearTimeout(hideTimer);
+      dismissTimer = window.setTimeout(() => setDismissing(true), POST_AUDIO_HOLD_MS);
+      hideTimer = window.setTimeout(
+        () => setHidden(true),
+        POST_AUDIO_HOLD_MS + FADE_MS,
+      );
+    };
+    const onAudioDone = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ event_id: string }>).detail;
+      if (detail.event_id !== lastAlert.event_id) return;
+      beginDismiss();
+    };
+    window.addEventListener(HAL_ALERT_AUDIO_DONE_EVENT, onAudioDone);
+    // Safety net: if no audio_done ever arrives (alert with no
+    // audio_b64, or HalVoice was busy and dropped playback), fade
+    // anyway after MAX_HOLD_MS so the banner never sticks forever.
+    const safetyTimer = window.setTimeout(beginDismiss, MAX_HOLD_MS);
+    return () => {
+      window.removeEventListener(HAL_ALERT_AUDIO_DONE_EVENT, onAudioDone);
+      window.clearTimeout(safetyTimer);
+      if (dismissTimer !== null) window.clearTimeout(dismissTimer);
+      if (hideTimer !== null) window.clearTimeout(hideTimer);
+    };
+  }, [lastAlert?.event_id, lastAlert]);
+
   if (!lastAlert) return null;
+  // Orchestrator steps (gate="procedure_step") render via the
+  // ProcedureProgressHud overlay; the post-procedure closure
+  // (gate="resolved") fires only to clear the EMERGENCY banner
+  // (its own visual change rides on its client_directives). Hide
+  // both so the two HUDs don't stack.
+  if (lastAlert.gate === "procedure_step" || lastAlert.gate === "resolved") {
+    return null;
+  }
+  if (hidden) return null;
 
   const isEmergency = lastAlert.severity === "emergency";
   const severityLabel =
@@ -180,7 +240,13 @@ export default function HalAlertHud() {
     // at the bottom. Offset downward past PartCaption/InteriorCaption's
     // "Highlighting / Now At" title so the two stack cleanly when both
     // are visible. Max width keeps the banner from spanning too wide.
-    <div className="fixed top-[5.25rem] left-1/2 -translate-x-1/2 z-30 pointer-events-none select-none">
+    <div
+      className="fixed top-[5.25rem] left-1/2 -translate-x-1/2 z-30 pointer-events-none select-none"
+      style={{
+        opacity: dismissing ? 0 : 1,
+        transition: `opacity ${FADE_MS}ms ease-out`,
+      }}
+    >
       <div
         className={
           "bg-black/85 backdrop-blur-[2px] px-5 py-3 w-[min(640px,calc(100vw-2rem))] " +

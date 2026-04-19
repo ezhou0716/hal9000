@@ -30,6 +30,7 @@ Run:
 """
 
 import asyncio
+import random
 import re
 import threading
 import time
@@ -47,6 +48,7 @@ from cactus_runtime import CactusSession
 
 import anomalies as anomalies_lib
 import cactus_proxy
+import demo_script
 import ora as ora_lib
 import telemetry as telemetry_lib
 from cactus_proxy import _transcribe_audio, apply_mishear_fixups
@@ -55,6 +57,7 @@ from config import (
     COMPLETION_OPTIONS,
     CORPUS_DIR,
     DEBUG_TRANSCRIBE,
+    DEMO_MODE,
     EMBED_MODEL,
     LLM_MODEL,
     SYSTEM_PROMPT,
@@ -64,7 +67,12 @@ from ora import AlertBroadcaster, AlertPayload, payload_to_sse, process_event
 from rag import EmbedRagIndex, build_context_block
 from telemetry import ShipState, build_telemetry_block, run_loop
 from tools import cactus_tools_json, dispatch
-from tts import synth_wav_base64, synth_wav_bytes
+from tts import (
+    cached_audio_count,
+    prerender_canned_audio,
+    synth_wav_base64,
+    synth_wav_bytes,
+)
 
 
 # Matches Gemma's occasional plain-text tool-call format when it fails to
@@ -115,6 +123,13 @@ class AppState:
     # (cooldown state stays accurate) but events are dropped before
     # reaching the Reasoner.
     alerts_enabled: bool = True
+    # Runtime demo-mode flag. Boots from config.DEMO_MODE env; flippable
+    # via /api/demo/enable + /api/demo/disable from the /ops panel.
+    demo_mode: bool = False
+    # asyncio.Event the seal_breach orchestrator awaits between Phase A
+    # and Phase B. The /api/voice handler sets it on the next Space
+    # press so the procedure resumes. None when no procedure is paused.
+    crew_ack_event: asyncio.Event | None = None
 
 
 state = AppState()
@@ -142,6 +157,98 @@ def reset_conversation() -> None:
     state.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
 
+# Operator scenario texts mirrored from CLASS_1_SCENARIOS in
+# client/src/app/ops/page.tsx. These get POSTed to /api/debug/fire_alert
+# verbatim when the operator clicks a Class 1 button. Listed here so
+# `prerender_canned_audio` warms them at startup and the SSE actor's
+# Piper call is a cache hit. Keep in sync with the client list — both
+# are demo constants and rarely change.
+_OPERATOR_SCENARIO_TEXTS: list[str] = [
+    "Commander, flagging an advisory status for review.",
+    "Commander, I am flagging a caution. Recommend checking the relevant panel.",
+    "Commander, warning. Your attention is required.",
+    "PRIORITY ALERT. Immediate crew action required.",
+    "Priority alert. Hull breach detected in the Destiny laboratory. "
+    "Commander, don emergency oxygen.",
+    "EMERGENCY. Cabin oxygen is critically low. Commander, don "
+    "oxygen masks now. I am compensating via ACS high-pressure "
+    "tank makeup. "
+    "Would you like me to highlight the main modules on the "
+    "exterior view?",
+    "EMERGENCY. Smoke detector trip in Destiny. Commander, shut off "
+    "ventilation in the affected segment and prepare portable fire "
+    "extinguishers. I am isolating the Destiny IMV. "
+    "Would you like me to navigate to Destiny?",
+    "EMERGENCY. Ammonia detected in the cabin atmosphere. Commander, "
+    "don emergency breathing apparatus and proceed to the Russian "
+    "segment safe haven. I am isolating the affected IFHX. "
+    "Would you like me to navigate to Destiny?",
+]
+
+
+def _collect_canned_lines() -> list[str]:
+    """Every static HAL-spoken line in the system, gathered for
+    pre-rendering at startup. Sources:
+      - demo script reply texts
+      - seal_breach orchestrator step lines
+      - the orchestrator's brief immediate ack
+      - non-orchestrated procedure ack lines (recover_cdra, etc.)
+      - tool ack templates rendered for every enum value
+      - the generic dispatch failure ack
+      - threshold rule canned texts (observer.py)
+      - operator-scenario texts the /ops Class 1 buttons POST
+    Duplicates are de-duplicated by `prerender_canned_audio`.
+    """
+    import procedures
+    from observer import _RULES
+    from tools import TOOL_SPECS
+
+    lines: list[str] = []
+
+    # Demo script + orchestrator
+    lines.extend(demo_script.all_reply_texts())
+    lines.extend(procedures.all_seal_breach_lines())
+    lines.append("Acknowledged. Beginning containment sequence.")
+    lines.append(procedures.CREW_ACK_REPLY)
+
+    # Non-orchestrated procedure ack lines (sync return strings)
+    from telemetry import ShipState
+    sample = ShipState.nominal()
+    for action in ("recover_cdra", "isolate_nh3_loop",
+                   "suppress_fire", "desaturate_cmgs"):
+        lines.append(procedures.PROCEDURES[action](sample))
+
+    # Tool ack templates rendered for each enum value
+    lines.append("I am unable to comply with that request, Ethan.")
+    for spec in TOOL_SPECS:
+        if spec.location != "client":
+            continue
+        # ack_template is "Bringing up the {view} view." etc.
+        # Render against every enum value of every required arg.
+        try:
+            required = spec.parameters.get("required", [])
+            if len(required) != 1:
+                continue
+            arg_name = required[0]
+            enum_vals = (
+                spec.parameters["properties"][arg_name].get("enum") or []
+            )
+            for v in enum_vals:
+                lines.append(spec.ack_template.format(**{arg_name: v}))
+        except Exception:  # noqa: BLE001
+            continue
+
+    # Threshold rule canned texts
+    for rule in _RULES:
+        if rule.canned_text:
+            lines.append(rule.canned_text)
+
+    # Operator scenario texts (mirrored from /ops)
+    lines.extend(_OPERATOR_SCENARIO_TEXTS)
+
+    return lines
+
+
 def messages_with_context(query_text: str) -> list[dict[str, Any]]:
     """Copy of state.messages with telemetry + RAG context prepended to
     the system message for this turn only. State stays clean for the
@@ -165,10 +272,101 @@ def messages_with_context(query_text: str) -> list[dict[str, Any]]:
     return msgs
 
 
-def run_turn(query_text: str, pcm_data: bytes | None = None) -> dict[str, Any]:
+def _serve_demo_step(step: demo_script.DemoStep, turn_no: int) -> dict[str, Any]:
+    """Return the canonical run_turn response shape for a scripted step.
+    Skips cloud + local + RAG entirely; uses pre-rendered cached audio
+    via synth_wav_base64 (cache hit on Piper).
+
+    Sleeps a randomised 1.0-2.0 s before returning so the client's
+    visualizer enters its "thinking" phase visibly and each turn feels
+    organically different. Cached audio otherwise returns in ~10ms
+    which reads as robotic on stage. We use `time.sleep` (not
+    asyncio.sleep) — the /api/text handler runs in the FastAPI
+    threadpool, and /api/voice's `await request.body()` has already
+    finished before we get here, so blocking the calling thread is
+    acceptable.
+    """
+    thinking_s = random.uniform(1.0, 2.0)
+    time.sleep(thinking_s)
+    dispatched = dispatch(list(step.function_calls))
+    if step.function_calls:
+        reply_text = dispatched.ack_text or step.reply_text or "Acknowledged."
+    else:
+        reply_text = step.reply_text
+    state.messages.append({"role": "assistant", "content": reply_text})
+    audio_b64 = synth_wav_base64(reply_text) if reply_text else None
+    print(
+        f"[turn {turn_no}] DEMO step={step.idx} thinking={thinking_s:.2f}s "
+        f"reply={reply_text!r} function_calls={step.function_calls}",
+        flush=True,
+    )
+    return {
+        "reply": reply_text,
+        "audio": audio_b64,
+        "client_directives": dispatched.client_directives,
+        "failed_calls": dispatched.failed_calls,
+        "source": "demo",
+    }
+
+
+def run_turn(
+    query_text: str,
+    pcm_data: bytes | None = None,
+    *,
+    bypass_demo: bool = False,
+) -> dict[str, Any]:
     assert state.llm is not None
     turn_no = len([m for m in state.messages if m["role"] == "user"])
     t_turn_start = time.perf_counter()
+
+    # Crew-confirmation pause: if the seal_breach orchestrator is
+    # awaiting confirmation between Phase A and Phase B, this voice/
+    # text turn is the crew acknowledging. Speak a brief cached reply
+    # and signal the orchestrator. Don't advance the demo pointer.
+    if (
+        not bypass_demo
+        and state.crew_ack_event is not None
+        and not state.crew_ack_event.is_set()
+    ):
+        state.crew_ack_event.set()
+        # Sit on the thinking delay so the audience perceives HAL
+        # processing the confirmation before the orchestrator's next
+        # narrated step lands on SSE.
+        thinking_s = random.uniform(1.0, 2.0)
+        time.sleep(thinking_s)
+        from procedures import CREW_ACK_REPLY
+        reply_text = CREW_ACK_REPLY
+        state.messages.append({"role": "assistant", "content": reply_text})
+        audio_b64 = synth_wav_base64(reply_text)
+        print(
+            f"[turn {turn_no}] CREW_ACK reply={reply_text!r} thinking={thinking_s:.2f}s",
+            flush=True,
+        )
+        return {
+            "reply": reply_text,
+            "audio": audio_b64,
+            "client_directives": [],
+            "failed_calls": [],
+            "source": "crew_ack",
+        }
+
+    # Demo mode short-circuit: when enabled, voice/text turns advance
+    # the script pointer and return that step's canned response. The
+    # crew's audio bytes are ignored entirely — script progresses by
+    # turn-arrival. Falls through to the LLM path on script-exhaustion
+    # or trigger mismatch. `bypass_demo=True` skips this path entirely
+    # (used by the /ops Text Chat workspace so operator sanity-checks
+    # don't burn through demo steps).
+    if state.demo_mode and not bypass_demo:
+        trigger = "voice" if pcm_data is not None else "text"
+        step = demo_script.step_for_trigger(trigger)
+        if step is not None:
+            return _serve_demo_step(step, turn_no)
+        print(
+            f"[turn {turn_no}] DEMO no step for trigger={trigger} "
+            f"(idx={demo_script.current_idx()}) — falling through to LLM",
+            flush=True,
+        )
 
     # Voice turns send the raw PCM straight to /omni — flash-preview's
     # native audio encoder handles ASR + reasoning in one pass and is
@@ -389,6 +587,31 @@ async def lifespan(_app: FastAPI):
     # emergency mode when the crew closes out a procedure.
     tools_module.set_alert_broadcaster(state.broadcaster, _on_alert)
     print("ORA loop running (alerts enabled).", flush=True)
+
+    # Pre-render every fixed HAL line in the system as base64 WAV so
+    # per-turn TTS is a dict lookup, not a Piper synth. Covers: demo
+    # script replies, seal_breach orchestrator narration, threshold
+    # rule canned texts, tool ack templates (set_view + every enum
+    # variant of highlight_part / navigate_to), procedure acks, the
+    # generic failure ack, and the operator scenario texts the /ops
+    # Class 1 buttons POST as `text`. ~30-40 entries; one-time cost
+    # ~3-5 s on Piper. Cache hits remove TTS from the per-turn
+    # critical path entirely.
+    print("Pre-rendering canned audio...", flush=True)
+    canned = _collect_canned_lines()
+    new_count = prerender_canned_audio(canned)
+    print(
+        f"Canned audio cached: {new_count} new entries, "
+        f"{cached_audio_count()} total.",
+        flush=True,
+    )
+
+    # Boot demo mode from env (toggleable at runtime via /api/demo/*).
+    state.demo_mode = DEMO_MODE
+    demo_script.reset()
+    if state.demo_mode:
+        print("Demo mode ON (script pointer at 0).", flush=True)
+
     print("All models ready.", flush=True)
     yield
     if state.ora_stop is not None:
@@ -435,13 +658,13 @@ class TextIn(BaseModel):
 
 
 @app.post("/api/text")
-def text(body: TextIn):
+def text(body: TextIn, bypass_demo: bool = False):
     state.messages.append({"role": "user", "content": body.text})
-    return run_turn(query_text=body.text)
+    return run_turn(query_text=body.text, bypass_demo=bypass_demo)
 
 
 @app.post("/api/voice")
-async def voice(request: Request):
+async def voice(request: Request, bypass_demo: bool = False):
     pcm = await request.body()
     state.messages.append({"role": "user", "content": ""})
     # On voice turns we don't have a text query for RAG; use the previous
@@ -452,7 +675,7 @@ async def voice(request: Request):
         if m.get("role") == "assistant" and isinstance(m.get("content"), str):
             last_text = m["content"]
             break
-    return run_turn(query_text=last_text, pcm_data=pcm)
+    return run_turn(query_text=last_text, pcm_data=pcm, bypass_demo=bypass_demo)
 
 
 @app.post("/api/reset")
@@ -661,5 +884,263 @@ def debug_full_reset():
         state.observer.reset_cooldowns()
     state.alerts_enabled = True
     reset_conversation()
+    # Intentionally NOT calling demo_script.reset() — useResetOnHardReload
+    # fires this endpoint on every hard refresh of `/` or `/exterior`,
+    # and a mid-demo refresh shouldn't snap the script pointer back to 0.
+    # Operator resets explicitly via POST /api/demo/reset.
     print("[debug] full reset — sim nominal, history wiped", flush=True)
     return {"ok": True}
+
+
+# ---- demo control plane ------------------------------------------
+
+
+class DemoAdvanceRequest(BaseModel):
+    idx: int | None = None
+
+
+@app.get("/api/demo/status")
+def demo_status():
+    step = demo_script.current_step()
+    return {
+        "enabled": state.demo_mode,
+        "current_idx": demo_script.current_idx(),
+        "total": demo_script.total_steps(),
+        "current_step": None if step is None else {
+            "idx": step.idx,
+            "trigger": step.trigger,
+            "reply_text": step.reply_text,
+            "function_calls": list(step.function_calls),
+            "notes": step.notes,
+        },
+    }
+
+
+@app.post("/api/demo/enable")
+def demo_enable():
+    state.demo_mode = True
+    demo_script.reset()
+    print("[demo] enabled — pointer reset to 0", flush=True)
+    return {"ok": True, "enabled": True, "current_idx": 0}
+
+
+@app.post("/api/demo/disable")
+def demo_disable():
+    state.demo_mode = False
+    print("[demo] disabled", flush=True)
+    return {"ok": True, "enabled": False}
+
+
+@app.post("/api/demo/advance")
+def demo_advance(body: DemoAdvanceRequest):
+    """Set the script pointer. With no body, advances by 1. With
+    `{"idx": N}`, jumps to N (clamped to [0, total])."""
+    if body.idx is None:
+        demo_script.jump_to(demo_script.current_idx() + 1)
+    else:
+        demo_script.jump_to(body.idx)
+    print(f"[demo] pointer at {demo_script.current_idx()}", flush=True)
+    return {"ok": True, "current_idx": demo_script.current_idx()}
+
+
+@app.post("/api/demo/reset")
+def demo_reset():
+    demo_script.reset()
+    print("[demo] pointer reset to 0", flush=True)
+    return {"ok": True, "current_idx": 0}
+
+
+# ---- audio-done signal from client (orchestrator step pacing) ----
+
+
+class AudioDoneRequest(BaseModel):
+    event_id: str
+
+
+@app.post("/api/procedure/audio_done")
+def procedure_audio_done(body: AudioDoneRequest):
+    """Called by the client (HalVoice) when an alert's audio finishes
+    playing. Fires the asyncio.Event registered for that event_id so
+    the orchestrator can advance to the next step. No-op if no waiter
+    was registered."""
+    import procedures
+    fired = procedures.signal_audio_done(body.event_id)
+    return {"ok": True, "fired": fired}
+
+
+# ---- combined inject + alert + orchestrator (Class 1 button) -----
+
+
+class InjectAndOrchestrateRequest(BaseModel):
+    anomaly: str
+    params: dict[str, Any] = {}
+    alert_name: str = "rapid_depress"
+    alert_severity: str = "emergency"
+    alert_module: str | None = "main_modules"
+    alert_text: str | None = None
+    delay_s: float = 6.0
+
+
+@app.post("/api/debug/inject_and_orchestrate")
+async def debug_inject_and_orchestrate(body: InjectAndOrchestrateRequest):
+    """Single-call combined flow for the /ops Rapid Depress button:
+       1. inject the anomaly into the physics sim
+       2. fire the canned operator alert (audio + SSE + history)
+       3. wait `delay_s` for the alert audio to finish playing
+       4. schedule seal_breach_orchestrator (the multi-step procedure)
+
+    Replaces the old behavior where the crew had to verbally trigger
+    `execute_procedure(seal_breach)` after the alert. With this flow
+    the entire emergency arc is button-driven — zero LLM gating.
+    """
+    if state.ship is None or state.broadcaster is None:
+        raise HTTPException(status_code=503, detail="sim not running")
+
+    # Pause proactive alerts BEFORE the inject so the observer can't
+    # fire threshold:rapid_depress (its canned text doesn't include
+    # the "I am bringing up the exterior view" sentence) on top of the
+    # operator alert we're about to broadcast. Restored at end of the
+    # orchestrator's finally block.
+    prior_alerts_enabled = state.alerts_enabled
+    state.alerts_enabled = False
+
+    # 1. Inject anomaly
+    try:
+        spec = anomalies_lib.inject(state.ship, body.anomaly, body.params)
+    except KeyError:
+        # Restore alerts before bailing.
+        state.alerts_enabled = prior_alerts_enabled
+        raise HTTPException(
+            status_code=404,
+            detail=f"unknown anomaly '{body.anomaly}'",
+        )
+    print(
+        f"[debug] inject_and_orchestrate: injected {spec.name} "
+        f"params={body.params} (alerts paused)",
+        flush=True,
+    )
+
+    # 2. Build canned alert event + register an audio-done waiter so
+    # the orchestrator can launch the moment the client finishes
+    # playing the alert audio (instead of after a fixed delay).
+    # Bake the exterior view + red-highlight directives into the
+    # alert payload itself so the visual happens THE INSTANT HAL
+    # starts speaking the priority alert — no asking, no waiting.
+    import procedures
+    alert_text = body.alert_text or spec.summary
+    canned_event_id = f"operator:{body.alert_name}:{int(time.time())}"
+    canned_done = procedures.register_audio_done_waiter(canned_event_id)
+    canned_directives: list[dict] = []
+    if body.alert_name == "rapid_depress":
+        canned_directives = [
+            {"name": "set_view", "arguments": {"view": "exterior"}},
+            {"name": "highlight_part",
+             "arguments": {"part": "main_modules", "risk": "emergency"}},
+        ]
+    event = AlertEvent(
+        event_id=canned_event_id,
+        source="operator",
+        name=body.alert_name,
+        severity=body.alert_severity,
+        summary=alert_text,
+        module=body.alert_module,
+        canned_text=alert_text,
+        snapshot={"operator_forced": True},
+        timestamp=time.time(),
+    )
+    # The shortened canned alert mentions the breach immediately, so
+    # the highlight should fire near the start of the audio (~1 s in,
+    # right after "Priority alert."). No need for the long delay we
+    # used with the longer original text.
+    canned_directive_delay_ms = (
+        1000 if body.alert_name == "rapid_depress" else 0
+    )
+    await process_event(
+        event, state.broadcaster, _on_alert,
+        use_llm_gate=False,
+        client_directives=canned_directives,
+        directive_delay_ms=canned_directive_delay_ms,
+    )
+
+    # 3 + 4. Schedule orchestrator: wait until the canned alert audio
+    # has finished playing on the client (signalled via /api/procedure/
+    # audio_done), then run the orchestrator. Fire-and-forget.
+    from procedures import seal_breach_orchestrator
+    fallback_delay_s = max(0.0, float(body.delay_s))
+
+    # Fresh asyncio.Event for the crew-confirmation pause inside the
+    # orchestrator. The /api/voice handler sets it on the next Space
+    # press; orchestrator awaits it between Phase A and Phase B.
+    state.crew_ack_event = asyncio.Event()
+    crew_ack_event = state.crew_ack_event
+
+    async def _run_after_canned_audio():
+        # Wait for the client to finish the canned alert audio. Fallback
+        # to the operator-supplied delay_s if the client never POSTs
+        # audio_done (e.g. a non-audience tab).
+        try:
+            await asyncio.wait_for(canned_done.wait(), timeout=60.0)
+            print(
+                f"[debug] inject_and_orchestrate: canned alert audio_done received",
+                flush=True,
+            )
+        except asyncio.TimeoutError:
+            print(
+                f"[debug] inject_and_orchestrate: audio_done timeout, "
+                f"falling back to {fallback_delay_s}s",
+                flush=True,
+            )
+            await asyncio.sleep(fallback_delay_s)
+        finally:
+            procedures.discard_audio_done_waiter(canned_event_id)
+
+        # Brief breath after the alert before HAL starts the procedure.
+        await asyncio.sleep(0.8)
+
+        print(
+            f"[debug] inject_and_orchestrate: launching seal_breach orchestrator",
+            flush=True,
+        )
+        try:
+            await seal_breach_orchestrator(
+                state.ship, state.broadcaster.broadcast, _on_alert,
+                crew_ack_event=crew_ack_event,
+            )
+        finally:
+            # Clear the event reference so subsequent voice turns
+            # resume normal demo-script behaviour.
+            if state.crew_ack_event is crew_ack_event:
+                state.crew_ack_event = None
+
+            # Hold a brief post-procedure quiet window so the final
+            # "Containment complete" banner dismisses on the client
+            # before any new alert can pop in. ProcedureProgressHud's
+            # SUSTAIN_MS is 9 s but sleeping that long after a 30 s
+            # demo is too much dead air; 5 s is enough to let the
+            # final audio decay + the user finish reading the banner.
+            await asyncio.sleep(5.0)
+
+            # Restore the sim to nominal — "Containment complete"
+            # implies the cabin has recovered. Without this, residual
+            # degraded state (pp_o2 < 20.5 from the leak) would
+            # immediately trip threshold:po2_low the moment alerts are
+            # re-enabled.
+            if state.ship is not None:
+                state.ship.reset_to_nominal()
+            if state.observer is not None:
+                state.observer.reset_cooldowns()
+            state.alerts_enabled = prior_alerts_enabled
+            print(
+                f"[debug] inject_and_orchestrate: orchestrator finished, "
+                f"sim reset to nominal, alerts re-enabled={prior_alerts_enabled}",
+                flush=True,
+            )
+
+    asyncio.create_task(_run_after_canned_audio())
+
+    return {
+        "ok": True,
+        "anomaly": spec.name,
+        "alert_fired": True,
+        "orchestrator_scheduled": True,
+    }

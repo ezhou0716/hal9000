@@ -154,6 +154,17 @@ def _build_prompt(
             "anything else — respond in natural-language text. When in "
             "doubt between a tool call and a text reply, always choose the "
             "text reply.",
+            "EXCEPTION — active emergency context: if the most recent "
+            "assistant turn is an emergency alert that named or offered a "
+            "procedure (close hatches, seal breach, fix CDRA, isolate "
+            "ammonia, suppress fire, desat CMGs), and the crew responds "
+            "with ANY imperative or affirmative ('yes', 'do it', 'close "
+            "them', 'now', 'go ahead', 'execute', the procedure name "
+            "again, etc.), this counts as a clear action request: emit "
+            "the matching execute_procedure tool call IMMEDIATELY. Do "
+            "NOT recap protocol, do NOT re-offer, do NOT ask 'shall I'. "
+            "The crew already authorised the action by responding to the "
+            "alert.",
             "If you DO emit a tool call, you MUST be able to identify the "
             "exact enum value the user named (e.g. the specific module "
             "like 'kibo_jpm' or 'tranquility', the specific part like "

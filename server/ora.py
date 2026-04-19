@@ -21,7 +21,7 @@ import asyncio
 import json
 import re
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from typing import Any, Callable
 
 import cactus_proxy
@@ -68,7 +68,13 @@ _SILENT_RE = re.compile(r"(?:^|\n)\s*SILENT\s*:", re.IGNORECASE)
 class AlertPayload:
     """Shape delivered to SSE subscribers and written to conversation
     history. `audio_b64` is a full base64 WAV, playable directly in
-    the browser via AudioContext.decodeAudioData."""
+    the browser via AudioContext.decodeAudioData.
+
+    `client_directives` lets a server-side step (e.g. an orchestrator
+    sub-step) drive scene changes inline with the spoken line — the
+    `useHalAlerts` hook dispatches them via `executeClientDirectives`
+    after audio playback fires. Optional; default empty list.
+    """
 
     event_id: str
     name: str
@@ -79,6 +85,26 @@ class AlertPayload:
     source: str           # "anomaly" | "threshold"
     timestamp: float
     gate: str             # "canned" | "llm"
+    client_directives: list[dict] = field(default_factory=list)
+    # If > 0, the client delays dispatching `client_directives` by
+    # this many ms after the SSE arrives — used so visual changes
+    # land in sync with a specific sentence in the audio (e.g. the
+    # rapid_depress alert fires the highlight when HAL says "I am
+    # bringing up the exterior view…", not at the start of the
+    # priority-alert announcement).
+    directive_delay_ms: int = 0
+    # When True, the client overlay holding this alert (e.g.
+    # ProcedureProgressHud) skips its auto-dismiss timer and waits for
+    # a subsequent alert to replace it. Used by the orchestrator's
+    # crew-confirmation step so the "Commander, confirm crew clear of
+    # Destiny" card stays on screen until the crew actually responds.
+    persistent: bool = False
+    # When True, the client overlay renders this alert in the
+    # post-emergency / "secured" theme: muted purple border + a SECURED
+    # pill replacing the step counter. Used by the orchestrator's
+    # final containment-complete step so the closure card visually
+    # matches the mitigated highlight on the exterior modules.
+    completion: bool = False
 
 
 class AlertBroadcaster:
@@ -200,6 +226,8 @@ async def process_event(
     on_alert: Callable[[AlertPayload], None] | None = None,
     *,
     use_llm_gate: bool = True,
+    client_directives: list[dict] | None = None,
+    directive_delay_ms: int = 0,
 ) -> AlertPayload | None:
     """Run Reasoner + Actor for one event.
 
@@ -253,6 +281,8 @@ async def process_event(
         source=event.source,
         timestamp=event.timestamp,
         gate=gate_kind,
+        client_directives=list(client_directives or []),
+        directive_delay_ms=directive_delay_ms,
     )
     await broadcaster.broadcast(payload)
     if on_alert is not None:

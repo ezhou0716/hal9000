@@ -20,12 +20,17 @@ const CLASS_LABEL: Record<string, string> = {
   warning:   "CLASS 2 · WARNING",
   caution:   "CLASS 3 · CAUTION",
   advisory:  "CLASS 4 · ADVISORY",
+  mitigated: "MITIGATED · DAMAGED",
 };
 
 // Warm-red accent echoes halVisualizer palette — Class 1/2 pop off
 // the monochrome banner. Class 3/4 stay white-dim so routine alerts
 // don't visually scream.
 const URGENT = new Set(["warning", "emergency"]);
+// Post-emergency muted purple — matches the mitigated Fresnel
+// palette in ISSExteriorScene so the scene tint and the caption pill
+// agree. Same low-saturation tone as the rest of the HUD.
+const MITIGATED_PURPLE = "rgb(180, 155, 230)";
 
 export default function PartCaption() {
   const searchParams = useSearchParams();
@@ -35,6 +40,16 @@ export default function PartCaption() {
   const risk = searchParams.get("risk");
   const classLabel = risk ? CLASS_LABEL[risk] ?? null : null;
   const urgent = risk ? URGENT.has(risk) : false;
+  const mitigated = risk === "mitigated";
+  // Status row label:
+  //   mitigated  → DAMAGED · CONTAINED  (post-emergency closure)
+  //   any class  → AFFECTED              (active alert)
+  //   plain      → HIGHLIGHTING          (informational)
+  const statusLabel = mitigated
+    ? "Damaged · Contained"
+    : classLabel
+      ? "Affected"
+      : "Highlighting";
 
   return (
     <div className="pointer-events-none fixed top-hud-inset left-1/2 -translate-x-1/2 z-30 select-none">
@@ -42,13 +57,19 @@ export default function PartCaption() {
         {classLabel && (
           <span
             className="font-mono uppercase tracking-[0.3em] text-[9px] mb-1"
-            style={{ color: urgent ? "rgb(255, 120, 80)" : undefined }}
+            style={{
+              color: mitigated
+                ? MITIGATED_PURPLE
+                : urgent
+                  ? "rgb(255, 120, 80)"
+                  : undefined,
+            }}
           >
             ● {classLabel}
           </span>
         )}
         <span className="font-mono uppercase tracking-[0.3em] text-[9px] text-white-dim">
-          {classLabel ? "Affected" : "Highlighting"}
+          {statusLabel}
         </span>
         <span className="font-serif text-[28px] text-white mt-1 leading-none">
           {entry.displayName}

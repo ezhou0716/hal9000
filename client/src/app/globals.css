@@ -19,3 +19,22 @@ body {
   overflow: hidden;
   font-family: var(--font-mono-src), ui-monospace, monospace;
 }
+
+/* Page-mount cover. Applied as a sibling div on `/` and `/exterior`
+ * that holds full black while the canvas + HUDs + captions finish
+ * their first-paint, then fades to transparent. Masks the staggered
+ * mount sequence (WebGL init takes ~150-300 ms even with cached GLB,
+ * so a plain opacity-on-wrapper fade is too short to hide it).
+ *
+ * Hold black for the first 55% (≈ 470 ms) then fade out over the
+ * remaining 45% (≈ 380 ms) — total 850 ms. `pointer-events: none`
+ * lets the user click through the overlay while it's mid-fade.
+ */
+@keyframes page-cover-out {
+  0%   { opacity: 1; }
+  55%  { opacity: 1; }
+  100% { opacity: 0; }
+}
+.page-cover-out {
+  animation: page-cover-out 1100ms ease-out forwards;
+}

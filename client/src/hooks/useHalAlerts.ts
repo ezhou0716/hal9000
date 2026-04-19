@@ -17,6 +17,14 @@ import { executeClientDirectives } from "@/lib/halTools";
  */
 export const HAL_ALERT_EVENT = "hal-alert-audio";
 
+/**
+ * Fired by HalVoice after a queued alert audio finishes playing.
+ * `event_id` matches the originating SSE alert. HalAlertHud listens
+ * for this so its banner fade is tied to actual audio completion
+ * instead of a wall-clock guess.
+ */
+export const HAL_ALERT_AUDIO_DONE_EVENT = "hal-alert-audio-done";
+
 /** sessionStorage keys. Two things persist across navigations:
  *
  *   1. `LAST_ALERT_KEY` — the single most-recent alert, used to drive
@@ -94,6 +102,7 @@ export type HalAlertAudioEvent = CustomEvent<{
   audio_b64: string;
   text: string;
   event_id: string;
+  gate: string;
 }>;
 
 /**
@@ -123,9 +132,38 @@ export type HalAlert = {
   module: string | null;
   text: string;
   audio_b64: string;
-  source: string; // "anomaly" | "threshold" | "operator"
+  source: string; // "anomaly" | "threshold" | "operator" | "procedure"
   timestamp: number;
-  gate: string; // "canned" | "llm" | "operator"
+  gate: string; // "canned" | "llm" | "operator" | "procedure_step" | "resolved"
+  /**
+   * Optional client-side tool calls the alert wants to fire alongside
+   * its narration. Used by the seal_breach orchestrator to drive scene
+   * choreography (set_view / navigate_to / highlight_part) inline with
+   * each spoken step. Dispatched via executeClientDirectives after the
+   * audio dispatch fires.
+   */
+  client_directives?: { name: string; arguments: Record<string, unknown> }[];
+  /**
+   * Optional ms to wait before firing client_directives. Used so a
+   * visual change (e.g. exterior + highlight) lands in sync with a
+   * specific sentence in the audio rather than at audio start.
+   */
+  directive_delay_ms?: number;
+  /**
+   * When true, overlays that show this alert (notably
+   * ProcedureProgressHud) skip their auto-dismiss timer and wait for
+   * a subsequent alert to replace it. Used for the crew-confirmation
+   * step which must stay on screen until the crew responds.
+   */
+  persistent?: boolean;
+  /**
+   * When true, renders the alert in the post-emergency "SECURED"
+   * theme: muted purple border + SECURED pill. Used by the
+   * containment-complete step at the end of the seal_breach
+   * orchestrator to match the mitigated highlight on the exterior
+   * modules.
+   */
+  completion?: boolean;
 };
 
 export type UseHalAlertsOptions = {
@@ -145,6 +183,13 @@ export type UseHalAlertsOptions = {
    * audience browser and the operator's backstage browser.
    */
   mute?: boolean;
+  /**
+   * If false, suppress dispatch of `alert.client_directives`. Use this
+   * for secondary subscribers (e.g. ProcedureProgressHud) so a single
+   * SSE frame doesn't trigger duplicate router pushes from each
+   * mounted hook instance. Default true.
+   */
+  dispatchDirectives?: boolean;
   /** Bounded alert history size; default 50. */
   historyLimit?: number;
 };
@@ -178,6 +223,7 @@ export function useHalAlerts(opts: UseHalAlertsOptions = {}) {
     // opt in explicitly.
     autoFocus = false,
     mute = false,
+    dispatchDirectives = true,
     historyLimit = 50,
   } = opts;
   const onAlertRef = useRef(opts.onAlert);
@@ -232,11 +278,41 @@ export function useHalAlerts(opts: UseHalAlertsOptions = {}) {
                 audio_b64: alert.audio_b64,
                 text: alert.text,
                 event_id: alert.event_id,
+                gate: alert.gate,
               },
             }),
           );
         } catch (err) {
           console.warn("[useHalAlerts] alert audio dispatch failed", err);
+        }
+      }
+
+      // Server-driven directives: orchestrator steps (and any future
+      // alert source) can ride directives on the payload to drive
+      // scene changes inline with the spoken line. Suppressed when
+      // `dispatchDirectives=false` — used by secondary subscribers
+      // (e.g. ProcedureProgressHud) to avoid duplicate router pushes.
+      // `directive_delay_ms` lets the server pin the dispatch to a
+      // specific moment in the audio (e.g. fire the red-highlight
+      // exactly when HAL says "I am bringing up the exterior view").
+      if (
+        dispatchDirectives &&
+        alert.client_directives &&
+        alert.client_directives.length
+      ) {
+        const directives = alert.client_directives;
+        const delay = Math.max(0, alert.directive_delay_ms ?? 0);
+        const fire = () => {
+          try {
+            executeClientDirectives(directives, { router });
+          } catch (err) {
+            console.warn("[useHalAlerts] alert directives failed", err);
+          }
+        };
+        if (delay > 0) {
+          window.setTimeout(fire, delay);
+        } else {
+          fire();
         }
       }
 
@@ -276,7 +352,7 @@ export function useHalAlerts(opts: UseHalAlertsOptions = {}) {
       es.close();
     };
     // Intentionally no `onAlert` in deps — callback is via ref.
-  }, [enabled, autoFocus, mute, historyLimit, router]);
+  }, [enabled, autoFocus, mute, dispatchDirectives, historyLimit, router]);
 
   return { lastAlert, alertHistory };
 }
