@@ -220,6 +220,19 @@ async def _run_gate(event: AlertEvent, *, timeout_s: float = 8.0) -> tuple[str, 
     return _parse_gate(resp.get("response", ""))
 
 
+_auto_launch_scheduler: Callable[[AlertEvent, str], None] | None = None
+
+
+def set_auto_launch_scheduler(cb: Callable[[AlertEvent, str], None] | None) -> None:
+    """Called by server.py at lifespan startup. The callback takes
+    `(event, procedure_name)` and schedules the orchestrator with the
+    server-side lifecycle wrapping (alerts pause, sim reset, etc.).
+    process_event invokes it after broadcasting an alert whose
+    (name, source) maps to a ProcedureSpec."""
+    global _auto_launch_scheduler
+    _auto_launch_scheduler = cb
+
+
 async def process_event(
     event: AlertEvent,
     broadcaster: AlertBroadcaster,
@@ -235,7 +248,39 @@ async def process_event(
     canned line (emergency/warning fast-path). Otherwise optionally
     run the gate; if the gate says SILENT, drop the event and return
     None. `use_llm_gate=False` is for tests + `/api/debug/fire_alert`
-    where the operator wants an unconditional broadcast."""
+    where the operator wants an unconditional broadcast.
+
+    Auto-launch: if the event's (name, source) maps to a ProcedureSpec
+    and no matching orchestrator is already running/queued, schedule
+    it after broadcasting via the `_auto_launch_scheduler` callback.
+    This is how observer-detected anomalies preemptively trigger HAL's
+    response procedures — the audience sees the alert and the
+    procedure start simultaneously, no operator click required.
+    """
+    import procedures  # local to avoid import cycle
+
+    # Dedupe check — skip entirely (no broadcast, no auto-launch) when
+    # a matching procedure is already in flight. Stops cooldown re-fires
+    # of the same anomaly from stomping the procedure's cards with a
+    # duplicate canned alert at t+60s.
+    if event.source in ("anomaly", "threshold"):
+        auto_spec = procedures.spec_for_event_name(event.name, event.source)
+        if auto_spec and procedures.procedure_running_or_queued(auto_spec.procedure):
+            print(
+                f"[ora] suppressing {event.event_id}: "
+                f"procedure {auto_spec.procedure} already in flight",
+                flush=True,
+            )
+            return None
+
+    # For anomaly-sourced events with a matching procedure, promote the
+    # spec's canned_alert_text onto the event so the broadcast matches
+    # the /ops-button flow exactly (same words, same audio cache hit).
+    if event.source == "anomaly":
+        promoted = procedures.spec_for_event_name(event.name, event.source)
+        if promoted and not event.canned_text:
+            from dataclasses import replace as _replace
+            event = _replace(event, canned_text=promoted.canned_alert_text)
 
     gate_kind = "canned"
     line: str
@@ -295,6 +340,27 @@ async def process_event(
         f"sev={event.severity} text={line[:80]!r}",
         flush=True,
     )
+
+    # Auto-launch the matching orchestrator. Operator-sourced events
+    # skip this — the /ops endpoint does its own scheduling with the
+    # full lifecycle wrap. Observer/threshold events get picked up
+    # here so HAL preemptively runs the procedure without needing a
+    # button click or voice command.
+    if event.source in ("anomaly", "threshold") and _auto_launch_scheduler:
+        launch_spec = procedures.spec_for_event_name(event.name, event.source)
+        if launch_spec and not procedures.procedure_running_or_queued(
+            launch_spec.procedure
+        ):
+            try:
+                _auto_launch_scheduler(event, launch_spec.procedure)
+                print(
+                    f"[ora] auto-launched procedure {launch_spec.procedure} "
+                    f"from event {event.event_id}",
+                    flush=True,
+                )
+            except Exception as e:  # noqa: BLE001
+                print(f"[ora] auto-launch scheduler error: {e}", flush=True)
+
     return payload
 
 

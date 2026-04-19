@@ -50,6 +50,7 @@ import anomalies as anomalies_lib
 import cactus_proxy
 import demo_script
 import ora as ora_lib
+import procedures
 import telemetry as telemetry_lib
 from cactus_proxy import _transcribe_audio, apply_mishear_fixups
 from config import (
@@ -205,11 +206,13 @@ def _collect_canned_lines() -> list[str]:
 
     lines: list[str] = []
 
-    # Demo script + orchestrator
+    # Demo script + orchestrator (covers every PROCEDURE_SPECS entry's
+    # canned alert + 4 narrated lines).
     lines.extend(demo_script.all_reply_texts())
-    lines.extend(procedures.all_seal_breach_lines())
+    lines.extend(procedures.all_procedure_lines())
     lines.append("Acknowledged. Beginning containment sequence.")
     lines.append(procedures.CREW_ACK_REPLY)
+    lines.append("Acknowledged.")
 
     # Non-orchestrated procedure ack lines (sync return strings)
     from telemetry import ShipState
@@ -586,6 +589,15 @@ async def lifespan(_app: FastAPI):
     # broadcasts via the same broadcaster so the UI drops out of
     # emergency mode when the crew closes out a procedure.
     tools_module.set_alert_broadcaster(state.broadcaster, _on_alert)
+
+    # Wire ora.process_event's observer-auto-launch callback so
+    # observer-detected anomalies / threshold crossings that map to
+    # a ProcedureSpec automatically schedule the matching orchestrator
+    # (with the shared lifecycle wrapper). Operator-sourced events
+    # (/ops buttons) are skipped — the endpoint does its own
+    # scheduling.
+    ora_lib.set_auto_launch_scheduler(_on_auto_launch)
+
     print("ORA loop running (alerts enabled).", flush=True)
 
     # Pre-render every fixed HAL line in the system as base64 WAV so
@@ -884,6 +896,9 @@ def debug_full_reset():
         state.observer.reset_cooldowns()
     state.alerts_enabled = True
     reset_conversation()
+    # Wipe orchestrator queue + running flag so a fresh demo run isn't
+    # poisoned by a stale from-the-last-rehearsal entry.
+    procedures.reset_queue_state()
     # Intentionally NOT calling demo_script.reset() — useResetOnHardReload
     # fires this endpoint on every hard refresh of `/` or `/exterior`,
     # and a mid-demo refresh shouldn't snap the script pointer back to 0.
@@ -968,179 +983,239 @@ def procedure_audio_done(body: AudioDoneRequest):
     return {"ok": True, "fired": fired}
 
 
-# ---- combined inject + alert + orchestrator (Class 1 button) -----
+# ---- generic procedure orchestration -------------------------------
 
 
+class RunProcedureRequest(BaseModel):
+    procedure: str                        # "seal_breach" | "recover_cdra" | …
+    inject: bool = True                   # also inject matching anomaly?
+    anomaly_params: dict[str, Any] = {}   # passed to anomalies_lib.inject
+    delay_s: float = 6.0                  # canned-alert audio_done fallback timeout
+
+
+@app.get("/api/debug/orchestrator_status")
+def debug_orchestrator_status():
+    """Running + queued procedure snapshot + live active_anomalies.
+    Useful for scripted tests and /ops console telemetry; no UI polls
+    this anymore."""
+    snap = procedures.status_snapshot()
+    active = list(state.ship.active_anomalies) if state.ship else []
+    return {**snap, "active_anomalies": active}
+
+
+async def _orchestrate_with_lifecycle(
+    spec: procedures.ProcedureSpec,
+    *,
+    canned_event_id: str | None = None,
+    canned_done_waiter: asyncio.Event | None = None,
+    fallback_delay_s: float = 6.0,
+) -> None:
+    """Shared wrapper for both /api/debug/run_procedure and the
+    observer auto-launch path. Pauses alerts → waits for the canned
+    alert's audio_done (or a fallback delay) → queues the orchestrator
+    on the procedure lock → post-quiet window → sim reset → restores
+    alerts. Guarantees only one procedure's cards are ever on screen
+    at a time."""
+    if state.ship is None or state.broadcaster is None:
+        return
+
+    prior_alerts_enabled = state.alerts_enabled
+    state.alerts_enabled = False
+
+    state.crew_ack_event = asyncio.Event()
+    crew_ack_event = state.crew_ack_event
+
+    try:
+        if canned_done_waiter is not None:
+            try:
+                await asyncio.wait_for(canned_done_waiter.wait(), timeout=60.0)
+                print(
+                    f"[lifecycle] {spec.procedure}: canned alert audio_done "
+                    f"received ({canned_event_id})",
+                    flush=True,
+                )
+            except asyncio.TimeoutError:
+                print(
+                    f"[lifecycle] {spec.procedure}: audio_done timeout, "
+                    f"falling back to {fallback_delay_s}s",
+                    flush=True,
+                )
+                await asyncio.sleep(fallback_delay_s)
+            finally:
+                if canned_event_id:
+                    procedures.discard_audio_done_waiter(canned_event_id)
+        else:
+            # Observer-auto-launch path with no explicit canned waiter —
+            # just a brief breath so the canned alert's SSE+audio gets
+            # a head start on the client.
+            await asyncio.sleep(0.8)
+
+        await asyncio.sleep(0.8)   # small gap before Phase A kicks in
+
+        print(
+            f"[lifecycle] queueing orchestrator for {spec.procedure}",
+            flush=True,
+        )
+        await procedures.run_procedure_queued(
+            spec, state.ship, state.broadcaster.broadcast, _on_alert,
+            crew_ack_event=crew_ack_event,
+        )
+    finally:
+        if state.crew_ack_event is crew_ack_event:
+            state.crew_ack_event = None
+        # Brief quiet window so the SECURED card can dismiss before
+        # alerts re-enable.
+        await asyncio.sleep(5.0)
+        if state.ship is not None:
+            state.ship.reset_to_nominal()
+        if state.observer is not None:
+            state.observer.reset_cooldowns()
+        state.alerts_enabled = prior_alerts_enabled
+        print(
+            f"[lifecycle] {spec.procedure} finished; sim reset, "
+            f"alerts re-enabled={prior_alerts_enabled}",
+            flush=True,
+        )
+
+
+def _on_auto_launch(event: AlertEvent, procedure_name: str) -> None:
+    """Callback fired by ora.process_event after broadcasting an
+    alert whose (name, source) maps to a ProcedureSpec. Registers an
+    audio_done waiter for the canned alert and schedules the
+    lifecycle-wrapped orchestrator. HAL preemptively runs the
+    matching procedure — the audience hears the alert and sees the
+    procedure start without an operator click or voice command."""
+    spec = procedures.PROCEDURE_SPECS.get(procedure_name)
+    if spec is None:
+        return
+    # Register a waiter for the canned alert's audio_done so the
+    # orchestrator launches the moment playback completes. If the
+    # event_id is already registered (operator path) the register
+    # helper overwrites — fine, the audio_done will still fire.
+    waiter = procedures.register_audio_done_waiter(event.event_id)
+    asyncio.create_task(_orchestrate_with_lifecycle(
+        spec,
+        canned_event_id=event.event_id,
+        canned_done_waiter=waiter,
+    ))
+
+
+@app.post("/api/debug/run_procedure")
+async def debug_run_procedure(body: RunProcedureRequest):
+    """Single-call orchestrator launcher for /ops. Injects the
+    matching anomaly (if body.inject), fires the canned alert with
+    directives drawn from the ProcedureSpec, then schedules the
+    orchestrator via the shared lifecycle wrapper."""
+    if state.ship is None or state.broadcaster is None:
+        raise HTTPException(status_code=503, detail="sim not running")
+
+    spec = procedures.PROCEDURE_SPECS.get(body.procedure)
+    if spec is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"unknown procedure '{body.procedure}'; "
+                   f"known: {sorted(procedures.PROCEDURE_SPECS.keys())}",
+        )
+
+    # Pause alerts right away so the observer can't double-fire on
+    # the same anomaly we're about to inject.
+    prior_alerts_enabled = state.alerts_enabled
+    state.alerts_enabled = False
+
+    if body.inject and spec.anomaly_keys:
+        anomaly_name = spec.anomaly_keys[0]
+        try:
+            anomalies_lib.inject(state.ship, anomaly_name, body.anomaly_params)
+        except KeyError:
+            print(
+                f"[debug] run_procedure: unknown anomaly '{anomaly_name}'; "
+                f"skipping inject",
+                flush=True,
+            )
+        else:
+            print(
+                f"[debug] run_procedure: injected {anomaly_name} "
+                f"params={body.anomaly_params}",
+                flush=True,
+            )
+
+    # Restore alerts_enabled because _orchestrate_with_lifecycle will
+    # pause them again for the orchestrator's duration — keeping the
+    # pause scoped entirely to the lifecycle wrapper means the observer
+    # stays responsive until the orchestrator actually starts.
+    state.alerts_enabled = prior_alerts_enabled
+
+    # Fire the canned alert. Visual directives + audio-done waiter are
+    # set up; observer auto-launch is inhibited because source="operator".
+    canned_event_id = f"operator:{spec.procedure}:{int(time.time())}"
+    canned_done = procedures.register_audio_done_waiter(canned_event_id)
+    canned_directives: list[dict] = []
+    if spec.highlight_part:
+        canned_directives.extend([
+            {"name": "set_view", "arguments": {"view": "exterior"}},
+            {"name": "highlight_part",
+             "arguments": {"part": spec.highlight_part, "risk": "emergency"}},
+        ])
+    elif spec.interior_area:
+        canned_directives.append({
+            "name": "navigate_to",
+            "arguments": {"area": spec.interior_area, "risk": "emergency"},
+        })
+    event = AlertEvent(
+        event_id=canned_event_id,
+        source="operator",
+        name=spec.procedure,
+        severity=spec.severity,
+        summary=spec.canned_alert_text,
+        module=spec.module,
+        canned_text=spec.canned_alert_text,
+        snapshot={"operator_forced": True},
+        timestamp=time.time(),
+    )
+    await process_event(
+        event, state.broadcaster, _on_alert,
+        use_llm_gate=False,
+        client_directives=canned_directives,
+        directive_delay_ms=1000 if canned_directives else 0,
+    )
+
+    asyncio.create_task(_orchestrate_with_lifecycle(
+        spec,
+        canned_event_id=canned_event_id,
+        canned_done_waiter=canned_done,
+        fallback_delay_s=max(0.0, float(body.delay_s)),
+    ))
+
+    return {
+        "ok": True,
+        "procedure": spec.procedure,
+        "alert_fired": True,
+        "orchestrator_scheduled": True,
+    }
+
+
+# Backwards-compat alias — the old rapid-depress-only endpoint now
+# delegates to the generic /api/debug/run_procedure with seal_breach.
 class InjectAndOrchestrateRequest(BaseModel):
-    anomaly: str
+    anomaly: str = "slow_o2_leak"
     params: dict[str, Any] = {}
-    alert_name: str = "rapid_depress"
-    alert_severity: str = "emergency"
-    alert_module: str | None = "main_modules"
+    # Alert metadata kept for callers still POSTing the old shape;
+    # the new path ignores them and reads everything from the spec.
+    alert_name: str | None = None
+    alert_severity: str | None = None
+    alert_module: str | None = None
     alert_text: str | None = None
     delay_s: float = 6.0
 
 
 @app.post("/api/debug/inject_and_orchestrate")
 async def debug_inject_and_orchestrate(body: InjectAndOrchestrateRequest):
-    """Single-call combined flow for the /ops Rapid Depress button:
-       1. inject the anomaly into the physics sim
-       2. fire the canned operator alert (audio + SSE + history)
-       3. wait `delay_s` for the alert audio to finish playing
-       4. schedule seal_breach_orchestrator (the multi-step procedure)
-
-    Replaces the old behavior where the crew had to verbally trigger
-    `execute_procedure(seal_breach)` after the alert. With this flow
-    the entire emergency arc is button-driven — zero LLM gating.
-    """
-    if state.ship is None or state.broadcaster is None:
-        raise HTTPException(status_code=503, detail="sim not running")
-
-    # Pause proactive alerts BEFORE the inject so the observer can't
-    # fire threshold:rapid_depress (its canned text doesn't include
-    # the "I am bringing up the exterior view" sentence) on top of the
-    # operator alert we're about to broadcast. Restored at end of the
-    # orchestrator's finally block.
-    prior_alerts_enabled = state.alerts_enabled
-    state.alerts_enabled = False
-
-    # 1. Inject anomaly
-    try:
-        spec = anomalies_lib.inject(state.ship, body.anomaly, body.params)
-    except KeyError:
-        # Restore alerts before bailing.
-        state.alerts_enabled = prior_alerts_enabled
-        raise HTTPException(
-            status_code=404,
-            detail=f"unknown anomaly '{body.anomaly}'",
-        )
-    print(
-        f"[debug] inject_and_orchestrate: injected {spec.name} "
-        f"params={body.params} (alerts paused)",
-        flush=True,
-    )
-
-    # 2. Build canned alert event + register an audio-done waiter so
-    # the orchestrator can launch the moment the client finishes
-    # playing the alert audio (instead of after a fixed delay).
-    # Bake the exterior view + red-highlight directives into the
-    # alert payload itself so the visual happens THE INSTANT HAL
-    # starts speaking the priority alert — no asking, no waiting.
-    import procedures
-    alert_text = body.alert_text or spec.summary
-    canned_event_id = f"operator:{body.alert_name}:{int(time.time())}"
-    canned_done = procedures.register_audio_done_waiter(canned_event_id)
-    canned_directives: list[dict] = []
-    if body.alert_name == "rapid_depress":
-        canned_directives = [
-            {"name": "set_view", "arguments": {"view": "exterior"}},
-            {"name": "highlight_part",
-             "arguments": {"part": "main_modules", "risk": "emergency"}},
-        ]
-    event = AlertEvent(
-        event_id=canned_event_id,
-        source="operator",
-        name=body.alert_name,
-        severity=body.alert_severity,
-        summary=alert_text,
-        module=body.alert_module,
-        canned_text=alert_text,
-        snapshot={"operator_forced": True},
-        timestamp=time.time(),
-    )
-    # The shortened canned alert mentions the breach immediately, so
-    # the highlight should fire near the start of the audio (~1 s in,
-    # right after "Priority alert."). No need for the long delay we
-    # used with the longer original text.
-    canned_directive_delay_ms = (
-        1000 if body.alert_name == "rapid_depress" else 0
-    )
-    await process_event(
-        event, state.broadcaster, _on_alert,
-        use_llm_gate=False,
-        client_directives=canned_directives,
-        directive_delay_ms=canned_directive_delay_ms,
-    )
-
-    # 3 + 4. Schedule orchestrator: wait until the canned alert audio
-    # has finished playing on the client (signalled via /api/procedure/
-    # audio_done), then run the orchestrator. Fire-and-forget.
-    from procedures import seal_breach_orchestrator
-    fallback_delay_s = max(0.0, float(body.delay_s))
-
-    # Fresh asyncio.Event for the crew-confirmation pause inside the
-    # orchestrator. The /api/voice handler sets it on the next Space
-    # press; orchestrator awaits it between Phase A and Phase B.
-    state.crew_ack_event = asyncio.Event()
-    crew_ack_event = state.crew_ack_event
-
-    async def _run_after_canned_audio():
-        # Wait for the client to finish the canned alert audio. Fallback
-        # to the operator-supplied delay_s if the client never POSTs
-        # audio_done (e.g. a non-audience tab).
-        try:
-            await asyncio.wait_for(canned_done.wait(), timeout=60.0)
-            print(
-                f"[debug] inject_and_orchestrate: canned alert audio_done received",
-                flush=True,
-            )
-        except asyncio.TimeoutError:
-            print(
-                f"[debug] inject_and_orchestrate: audio_done timeout, "
-                f"falling back to {fallback_delay_s}s",
-                flush=True,
-            )
-            await asyncio.sleep(fallback_delay_s)
-        finally:
-            procedures.discard_audio_done_waiter(canned_event_id)
-
-        # Brief breath after the alert before HAL starts the procedure.
-        await asyncio.sleep(0.8)
-
-        print(
-            f"[debug] inject_and_orchestrate: launching seal_breach orchestrator",
-            flush=True,
-        )
-        try:
-            await seal_breach_orchestrator(
-                state.ship, state.broadcaster.broadcast, _on_alert,
-                crew_ack_event=crew_ack_event,
-            )
-        finally:
-            # Clear the event reference so subsequent voice turns
-            # resume normal demo-script behaviour.
-            if state.crew_ack_event is crew_ack_event:
-                state.crew_ack_event = None
-
-            # Hold a brief post-procedure quiet window so the final
-            # "Containment complete" banner dismisses on the client
-            # before any new alert can pop in. ProcedureProgressHud's
-            # SUSTAIN_MS is 9 s but sleeping that long after a 30 s
-            # demo is too much dead air; 5 s is enough to let the
-            # final audio decay + the user finish reading the banner.
-            await asyncio.sleep(5.0)
-
-            # Restore the sim to nominal — "Containment complete"
-            # implies the cabin has recovered. Without this, residual
-            # degraded state (pp_o2 < 20.5 from the leak) would
-            # immediately trip threshold:po2_low the moment alerts are
-            # re-enabled.
-            if state.ship is not None:
-                state.ship.reset_to_nominal()
-            if state.observer is not None:
-                state.observer.reset_cooldowns()
-            state.alerts_enabled = prior_alerts_enabled
-            print(
-                f"[debug] inject_and_orchestrate: orchestrator finished, "
-                f"sim reset to nominal, alerts re-enabled={prior_alerts_enabled}",
-                flush=True,
-            )
-
-    asyncio.create_task(_run_after_canned_audio())
-
-    return {
-        "ok": True,
-        "anomaly": spec.name,
-        "alert_fired": True,
-        "orchestrator_scheduled": True,
-    }
+    """Legacy endpoint — delegates to /api/debug/run_procedure with
+    procedure=seal_breach. Kept so any client still POSTing the old
+    shape (rapid-depress button on stale builds) keeps working."""
+    return await debug_run_procedure(RunProcedureRequest(
+        procedure="seal_breach",
+        inject=True,
+        anomaly_params=body.params,
+        delay_s=body.delay_s,
+    ))

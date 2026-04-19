@@ -86,78 +86,54 @@ def set_alert_broadcaster(broadcaster: Any,
 def _execute_procedure_handler(args: dict[str, Any]) -> HandlerReturn:
     """Dispatch an emergency-response procedure into the physics sim.
 
-    `seal_breach` is routed through `procedures.seal_breach_orchestrator`
-    — a multi-step async sequence that locates the breach, evacuates
-    crew, seals the hatches, and confirms pressure stable, narrating
-    each step over SSE. The handler returns a brief immediate ack
-    ("Acknowledged. Beginning containment sequence.") so HAL speaks the
-    handoff while the orchestrator runs to completion in the background.
+    Every procedure (seal_breach, recover_cdra, isolate_nh3_loop,
+    suppress_fire, desaturate_cmgs) is routed through the same
+    interactive orchestrator: a 4-card narrated sequence (diagnose →
+    optional ask_crew pause → execute + state mutation → SECURED
+    completion) plus a closure broadcast that clears the EMERGENCY
+    banner. The handler returns the immediate ack so HAL speaks the
+    handoff while the orchestrator runs in the background.
 
-    Other procedures (`recover_cdra`, `isolate_nh3_loop`, etc.) keep the
-    original single-shot behaviour: mutate state, return the
-    procedure's confirmation line, fire a low-severity resolution
-    broadcast over SSE so the audience UI drops out of emergency mode.
-    Their broadcast carries no audio_b64 — HAL already speaks the
-    confirmation via the dispatch ack, so doubling would mean two TTS
-    plays.
+    Concurrent calls serialise through `procedures.run_procedure_queued`
+    — only one orchestrator runs at a time; subsequent ones wait FIFO
+    on the lock so cards never stack on the HUD.
     """
     # Imports local to the handler to avoid circular module graph.
-    from procedures import execute as execute_procedure, seal_breach_orchestrator
-    from ora import AlertPayload
+    from procedures import (
+        execute as execute_procedure,
+        PROCEDURE_SPECS,
+        run_procedure_queued,
+    )
 
     if _ship_state is None:
         raise RuntimeError("physics sim not initialised")
     action = args["action"]
 
-    # seal_breach is the agentic multi-step orchestrator. Schedule it
-    # and hand HAL a brief immediate ack so the response audio plays
-    # ~1 s before the first orchestrator step lands on SSE.
-    if action == "seal_breach":
-        if _alert_broadcaster is not None:
-            try:
-                loop = asyncio.get_event_loop()
-                loop.create_task(seal_breach_orchestrator(
-                    _ship_state,
-                    _alert_broadcaster.broadcast,
-                    _alert_history_cb,
-                ))
-            except RuntimeError:
-                # No running loop (test path) — fall back to sync mutation
-                # so the state still reaches the right terminal value.
-                execute_procedure(_ship_state, action)
-        else:
-            # No broadcaster wired (also test path). Sync fallback.
-            execute_procedure(_ship_state, action)
-        return "Acknowledged. Beginning containment sequence."
+    spec = PROCEDURE_SPECS.get(action)
+    if spec is None:
+        # Unknown action — fall back to sync mutation (raises KeyError
+        # for truly unknown actions; the legacy PROCEDURES dict is the
+        # source of truth for the enum).
+        execute_procedure(_ship_state, action)
+        return "Acknowledged."
 
-    ack_text = execute_procedure(_ship_state, action)
-
-    # Fire-and-forget resolution broadcast for non-orchestrated procedures.
     if _alert_broadcaster is not None:
-        module = _PROCEDURE_MODULES.get(action)
-        payload = AlertPayload(
-            event_id=f"procedure:{action}:{int(time.time())}",
-            name=action,
-            severity="advisory",  # drop out of emergency colour space
-            module=module,
-            text=ack_text,
-            audio_b64="",  # HAL speaks via dispatch ack; no double voice
-            source="procedure",
-            timestamp=time.time(),
-            gate="resolved",
-        )
         try:
             loop = asyncio.get_event_loop()
-            loop.create_task(_alert_broadcaster.broadcast(payload))
+            loop.create_task(run_procedure_queued(
+                spec,
+                _ship_state,
+                _alert_broadcaster.broadcast,
+                _alert_history_cb,
+            ))
         except RuntimeError:
-            # No running loop — server.py uses uvicorn which guarantees one,
-            # so this branch is for non-server callers (tests). Ignore.
-            pass
-        if _alert_history_cb is not None:
-            try:
-                _alert_history_cb(payload)
-            except Exception:  # noqa: BLE001
-                pass
+            # No running loop (test path) — fall back to sync mutation
+            # so the state still reaches the right terminal value.
+            execute_procedure(_ship_state, action)
+    else:
+        # No broadcaster wired (also test path). Sync fallback.
+        execute_procedure(_ship_state, action)
+    return "Acknowledged. Beginning containment sequence."
 
     return ack_text
 

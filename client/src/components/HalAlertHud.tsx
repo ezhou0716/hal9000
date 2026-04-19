@@ -116,6 +116,14 @@ const THREAT_NAME: Record<string, string> = {
   "cabin_fire":                     "FIRE",
   "toxic_atmosphere":               "TOXIC ATMOSPHERE · NH3",
   "toxic_atmosphere_nh3":           "TOXIC ATMOSPHERE · NH3",
+  // The generic /api/debug/run_procedure endpoint broadcasts alerts
+  // keyed on the procedure name rather than the anomaly name, so
+  // every procedure gets its own threat-label mapping for the HUD.
+  "seal_breach":                    "RAPID DEPRESS",
+  "suppress_fire":                  "FIRE",
+  "isolate_nh3_loop":               "TOXIC ATMOSPHERE · NH3",
+  "recover_cdra":                   "CO2 SCRUBBER FAULT",
+  "desaturate_cmgs":                "CMG SATURATION",
 };
 
 // Class 1 + Class 2 get the attention-grabbing ping.

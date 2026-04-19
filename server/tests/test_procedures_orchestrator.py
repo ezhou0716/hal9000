@@ -209,3 +209,164 @@ def test_crew_ack_reply_constant_is_cacheable():
     assert procedures.CREW_ACK_REPLY
     assert isinstance(procedures.CREW_ACK_REPLY, str)
     assert procedures.CREW_ACK_REPLY.strip()
+
+
+# ---- Generic ProcedureSpec orchestrator coverage --------------------
+
+
+@pytest.mark.parametrize(
+    "procedure_name", sorted(procedures.PROCEDURE_SPECS.keys())
+)
+def test_every_spec_runs_full_4_card_flow(procedure_name):
+    """Every entry in PROCEDURE_SPECS produces:
+       - diagnose step (with highlight directive if spec.highlight_part)
+       - ask_crew step ONLY if spec.crew_risk
+       - execute step (mutates state via spec.mutation)
+       - complete step (SECURED theme, mitigated highlight if applicable)
+       - + 1 closure broadcast (gate=resolved) at the end
+    """
+    spec = procedures.PROCEDURE_SPECS[procedure_name]
+    state = ShipState.nominal()
+    # Inject the spec's first anomaly so the mutation has work to do.
+    if spec.anomaly_keys:
+        state.active_anomalies.append(spec.anomaly_keys[0])
+
+    captured, broadcast = _capture_broadcaster()
+    _run(procedures.run_procedure_orchestrator(
+        spec, state, broadcast, None, crew_ack_event=_preset_ack_event(),
+    ))
+
+    steps = [p for p in captured if p.gate == "procedure_step"]
+    closures = [p for p in captured if p.gate == "resolved"]
+
+    expected_step_count = 4 if spec.crew_risk else 3
+    assert len(steps) == expected_step_count, (
+        f"{procedure_name} expected {expected_step_count} steps, got {len(steps)}"
+    )
+    assert len(closures) == 1
+
+    # Every step is keyed to this procedure's name.
+    for s in steps:
+        assert s.name == procedure_name
+        assert s.event_id.startswith(f"procedure:{procedure_name}:step_")
+
+    # Final step carries the SECURED completion flag.
+    assert steps[-1].completion is True
+
+    # ask_crew step is persistent so it stays until crew confirms.
+    if spec.crew_risk:
+        assert steps[1].persistent is True
+
+    # Diagnose step's highlight matches the spec; final step fades to
+    # mitigated. Procedures without a highlight_part skip both.
+    if spec.highlight_part:
+        assert steps[0].client_directives == [
+            {"name": "highlight_part",
+             "arguments": {"part": spec.highlight_part, "risk": "emergency"}},
+        ]
+        assert steps[-1].client_directives == [
+            {"name": "highlight_part",
+             "arguments": {"part": spec.highlight_part, "risk": "mitigated"}},
+        ]
+    else:
+        assert steps[0].client_directives == []
+        assert steps[-1].client_directives == []
+
+
+@pytest.mark.parametrize(
+    "procedure_name", sorted(procedures.PROCEDURE_SPECS.keys())
+)
+def test_every_spec_mutation_runs(procedure_name):
+    """The execute step must call spec.mutation, which clears the
+    matching anomaly from active_anomalies."""
+    spec = procedures.PROCEDURE_SPECS[procedure_name]
+    state = ShipState.nominal()
+    for key in spec.anomaly_keys:
+        state.active_anomalies.append(key)
+
+    _, broadcast = _capture_broadcaster()
+    _run(procedures.run_procedure_orchestrator(
+        spec, state, broadcast, None, crew_ack_event=_preset_ack_event(),
+    ))
+
+    for key in spec.anomaly_keys:
+        assert key not in state.active_anomalies, (
+            f"{procedure_name} should clear anomaly {key}"
+        )
+
+
+def test_status_snapshot_initial_is_empty():
+    procedures.reset_queue_state()
+    snap = procedures.status_snapshot()
+    assert snap["running"] is None
+    assert snap["queued"] == []
+
+
+def test_run_procedure_queued_serialises_concurrent_calls():
+    """Two run_procedure_queued tasks fired concurrently must run
+    serially via the orchestrator lock — only one running at a time,
+    queue drains in FIFO order."""
+    procedures.reset_queue_state()
+    state = ShipState.nominal()
+    state.active_anomalies.extend(["slow_o2_leak", "cdra_regen_fail"])
+
+    captured, broadcast = _capture_broadcaster()
+
+    # Snapshot the running flag at each broadcast — every step happens
+    # under the lock, so we should never see two distinct procedures
+    # interleave their step broadcasts.
+    running_per_step: list[str] = []
+
+    async def snapshot_broadcast(payload):
+        running_per_step.append(procedures._orchestrator_running or "")
+        await broadcast(payload)
+
+    seal_spec = procedures.PROCEDURE_SPECS["seal_breach"]
+    cdra_spec = procedures.PROCEDURE_SPECS["recover_cdra"]
+
+    async def driver():
+        # Fire both in the same event-loop tick so they race for the lock.
+        a = asyncio.create_task(procedures.run_procedure_queued(
+            seal_spec, state, snapshot_broadcast, None,
+            crew_ack_event=_preset_ack_event(),
+        ))
+        b = asyncio.create_task(procedures.run_procedure_queued(
+            cdra_spec, state, snapshot_broadcast, None,
+            crew_ack_event=_preset_ack_event(),
+        ))
+        await asyncio.gather(a, b)
+
+    _run(driver())
+
+    # Lock cleared after both finish.
+    assert procedures._orchestrator_running is None
+    assert procedures._orchestrator_queue == []
+
+    # The running flag during each broadcast must be one of the two
+    # procedures (never both interleaved within the same procedure's
+    # step burst). Verify by walking the snapshots and asserting each
+    # contiguous run of identical values matches one orchestrator's
+    # full step sequence (5 broadcasts for crew_risk=True seal_breach,
+    # 4 for crew_risk=False recover_cdra). Order between them isn't
+    # guaranteed by asyncio.gather (whichever wins the lock first
+    # goes first), but they MUST NOT interleave.
+    runs: list[tuple[str, int]] = []
+    for r in running_per_step:
+        if runs and runs[-1][0] == r:
+            runs[-1] = (r, runs[-1][1] + 1)
+        else:
+            runs.append((r, 1))
+    assert len(runs) == 2, f"expected 2 contiguous bursts, got {runs}"
+    expected_counts = sorted([5, 4])  # seal_breach=5, recover_cdra=4
+    actual_counts = sorted(c for _, c in runs)
+    assert actual_counts == expected_counts
+
+
+def test_all_procedure_lines_covers_every_spec():
+    lines = procedures.all_procedure_lines()
+    # Every spec contributes 1 canned alert + (3 or 4) lines.
+    for spec in procedures.PROCEDURE_SPECS.values():
+        assert spec.canned_alert_text in lines
+        for line in spec.lines.values():
+            if line.strip():
+                assert line in lines

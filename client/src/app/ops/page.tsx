@@ -66,72 +66,46 @@ const QUICK_ALERTS = [
 // contradicting its own alert — so we fire /api/debug/inject in
 // parallel with /api/debug/fire_alert when the scenario button is
 // clicked.
+// Class 1 scenarios → procedure name. Each button POSTs
+// /api/debug/run_procedure which looks up the matching ProcedureSpec
+// server-side: canned alert text, severity, module, highlight target,
+// orchestrator script. Anomaly inject + alert + 4-card orchestrator
+// all run from the one POST.
 const CLASS_1_SCENARIOS = [
   {
     name: "rapid_depress",
-    module: "main_modules",
+    procedure: "seal_breach",
     label: "Rapid Depress",
     subtext: "Hull breach / rapid cabin P drop",
-    text: (
-      "Priority alert. Hull breach detected in the Destiny laboratory. " +
-      "Commander, don emergency oxygen."
-    ),
-    stateChange: {
-      anomaly: "slow_o2_leak",
-      params: { kpa_per_min: 15.0 },
-    },
-  },
-  {
-    name: "po2_critical",
-    module: "main_modules",
-    label: "O2 Depletion",
-    subtext: "pO2 critically low",
-    text: (
-      "EMERGENCY. Cabin oxygen is critically low. Commander, don " +
-      "oxygen masks now. I am compensating via ACS high-pressure " +
-      "tank makeup. " +
-      "Would you like me to highlight the main modules on the " +
-      "exterior view?"
-    ),
-    stateChange: {
-      anomaly: "slow_o2_leak",
-      params: { kpa_per_min: 15.0 },
-    },
+    anomaly_params: { kpa_per_min: 15.0 } as Record<string, number>,
   },
   {
     name: "cabin_fire",
-    module: "destiny",
+    procedure: "suppress_fire",
     label: "Fire · Destiny",
     subtext: "Smoke detector trip",
-    text: (
-      "EMERGENCY. Smoke detector trip in Destiny. Commander, shut off " +
-      "ventilation in the affected segment and prepare portable fire " +
-      "extinguishers. I am isolating the Destiny IMV. " +
-      "Would you like me to navigate to Destiny?"
-    ),
-    stateChange: {
-      // No first-class fire anomaly in Phase 0; simulate the thermal
-      // effect via IATCS pump loss — cabin temp rises fast, which
-      // reads as consistent with a fire in the HAL telemetry.
-      anomaly: "iatcs_mtl_pump_fail",
-      params: { health: 0.0 },
-    },
+    anomaly_params: { health: 0.0 } as Record<string, number>,
   },
   {
     name: "toxic_atmosphere_nh3",
-    module: "destiny",
+    procedure: "isolate_nh3_loop",
     label: "Tox Atm · NH3",
     subtext: "Ammonia detected in cabin",
-    text: (
-      "EMERGENCY. Ammonia detected in the cabin atmosphere. Commander, " +
-      "don emergency breathing apparatus and proceed to the Russian " +
-      "segment safe haven. I am isolating the affected IFHX. " +
-      "Would you like me to navigate to Destiny?"
-    ),
-    stateChange: {
-      anomaly: "ammonia_loop_leak",
-      params: { rate_kg_s: 0.1 },
-    },
+    anomaly_params: { rate_kg_s: 0.1 } as Record<string, number>,
+  },
+  {
+    name: "cdra_fault",
+    procedure: "recover_cdra",
+    label: "CDRA Fault",
+    subtext: "CO2 scrubber regen failure",
+    anomaly_params: {} as Record<string, number>,
+  },
+  {
+    name: "cmg_saturation",
+    procedure: "desaturate_cmgs",
+    label: "CMG Saturation",
+    subtext: "Momentum near envelope",
+    anomaly_params: { fraction: 0.92 } as Record<string, number>,
   },
 ] as const;
 
@@ -354,37 +328,17 @@ export default function OpsConsole() {
                   key={s.name}
                   disabled={busy}
                   onClick={async () => {
-                    // rapid_depress goes through the combined endpoint
-                    // — inject + canned alert + ~6 s delay + scheduled
-                    // seal_breach orchestrator. Audience sees the full
-                    // emergency arc end-to-end with zero LLM gating.
-                    if (s.name === "rapid_depress") {
-                      await post("/api/debug/inject_and_orchestrate", {
-                        anomaly: s.stateChange.anomaly,
-                        params: s.stateChange.params,
-                        alert_name: s.name,
-                        alert_severity: "emergency",
-                        alert_module: s.module,
-                        alert_text: s.text,
-                        delay_s: 6.0,
-                      });
-                      return;
-                    }
-                    // Other Class 1 scenarios still rely on the
-                    // existing inject + fire_alert pair (no
-                    // orchestrator yet for fire / NH3 / O2 depletion).
-                    await Promise.all([
-                      post("/api/debug/inject", {
-                        anomaly: s.stateChange.anomaly,
-                        params: s.stateChange.params,
-                      }),
-                      post("/api/debug/fire_alert", {
-                        name: s.name,
-                        severity: "emergency",
-                        module: s.module,
-                        text: s.text,
-                      }),
-                    ]);
+                    // All Class 1 scenarios go through the unified
+                    // /api/debug/run_procedure endpoint. The server
+                    // looks up the matching ProcedureSpec for canned
+                    // alert text, severity, visual directives, and
+                    // the 4-card orchestrator script.
+                    await post("/api/debug/run_procedure", {
+                      procedure: s.procedure,
+                      inject: true,
+                      anomaly_params: s.anomaly_params,
+                      delay_s: 6.0,
+                    });
                   }}
                   className={
                     "text-left bg-black px-3 py-2 " +

@@ -14,6 +14,7 @@ from dataclasses import asdict
 import pytest
 
 import ora
+import procedures
 from observer import AlertEvent
 from ora import (
     AlertBroadcaster,
@@ -22,6 +23,17 @@ from ora import (
     payload_to_sse,
     process_event,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_orchestrator_state():
+    """Each test starts with an empty orchestrator queue + no
+    auto-launch scheduler so process_event behaves predictably."""
+    procedures.reset_queue_state()
+    ora.set_auto_launch_scheduler(None)
+    yield
+    procedures.reset_queue_state()
+    ora.set_auto_launch_scheduler(None)
 
 
 # ---- shared fixtures -----------------------------------------------
@@ -316,3 +328,123 @@ def test_payload_to_sse_frame_is_well_formed():
     assert parsed["event_id"] == "test:1"
     assert parsed["text"].startswith("Commander")
     assert parsed["gate"] == "llm"
+
+
+# ---- observer auto-launch + procedure dedupe ------------------------
+
+
+def test_anomaly_event_promotes_canned_text_from_procedure_spec():
+    """An anomaly event without canned_text gets the matching
+    ProcedureSpec.canned_alert_text injected, so the broadcast wording
+    matches the /ops-button flow exactly."""
+    broadcaster = AlertBroadcaster()
+    captured: list[AlertPayload] = []
+
+    async def capture(payload: AlertPayload) -> None:
+        captured.append(payload)
+
+    broadcaster.broadcast = capture  # type: ignore[assignment]
+
+    ev = AlertEvent(
+        event_id="anomaly:slow_o2_leak",
+        source="anomaly",
+        name="slow_o2_leak",
+        severity="caution",
+        summary="raw observer summary",
+        module="main_modules",
+        canned_text=None,            # observer doesn't carry canned text
+        snapshot={},
+        timestamp=time.time(),
+    )
+    asyncio.run(process_event(ev, broadcaster))
+    assert captured
+    expected = procedures.PROCEDURE_SPECS["seal_breach"].canned_alert_text
+    assert captured[0].text == expected
+    assert captured[0].gate == "canned"
+
+
+def test_observer_event_auto_launches_procedure(monkeypatch):
+    """When an anomaly event with a matching ProcedureSpec is
+    processed, the auto-launch scheduler gets called with the right
+    procedure name."""
+    launched: list[tuple[str, str]] = []
+
+    def scheduler(event, procedure_name):
+        launched.append((event.event_id, procedure_name))
+
+    ora.set_auto_launch_scheduler(scheduler)
+
+    broadcaster = AlertBroadcaster()
+    async def capture(_p): pass
+    broadcaster.broadcast = capture  # type: ignore[assignment]
+
+    ev = AlertEvent(
+        event_id="anomaly:cdra_regen_fail",
+        source="anomaly",
+        name="cdra_regen_fail",
+        severity="caution",
+        summary="cdra fault",
+        module="tranquility",
+        canned_text=None,
+        snapshot={},
+        timestamp=time.time(),
+    )
+    asyncio.run(process_event(ev, broadcaster))
+    assert launched == [("anomaly:cdra_regen_fail", "recover_cdra")]
+
+
+def test_operator_sourced_events_skip_auto_launch():
+    """Operator-fired alerts (from /api/debug/run_procedure) must NOT
+    trigger auto-launch — the endpoint does its own scheduling."""
+    launched: list[str] = []
+    ora.set_auto_launch_scheduler(lambda ev, name: launched.append(name))
+
+    broadcaster = AlertBroadcaster()
+    async def capture(_p): pass
+    broadcaster.broadcast = capture  # type: ignore[assignment]
+
+    ev = AlertEvent(
+        event_id="operator:seal_breach:1234",
+        source="operator",
+        name="seal_breach",
+        severity="emergency",
+        summary="op alert",
+        module="main_modules",
+        canned_text="Priority alert.",
+        snapshot={},
+        timestamp=time.time(),
+    )
+    asyncio.run(process_event(ev, broadcaster, use_llm_gate=False))
+    assert launched == []
+
+
+def test_dedupe_skips_event_when_orchestrator_running():
+    """If an orchestrator for the matching procedure is already
+    running, process_event drops the event entirely (no broadcast,
+    no auto-launch)."""
+    procedures.reset_queue_state()
+    procedures._orchestrator_queue.append("seal_breach")  # simulate queued
+
+    launched: list[str] = []
+    ora.set_auto_launch_scheduler(lambda ev, name: launched.append(name))
+
+    broadcaster = AlertBroadcaster()
+    captured: list[AlertPayload] = []
+    async def capture(p): captured.append(p)
+    broadcaster.broadcast = capture  # type: ignore[assignment]
+
+    ev = AlertEvent(
+        event_id="anomaly:slow_o2_leak",
+        source="anomaly",
+        name="slow_o2_leak",
+        severity="caution",
+        summary="dup",
+        module="main_modules",
+        canned_text=None,
+        snapshot={},
+        timestamp=time.time(),
+    )
+    result = asyncio.run(process_event(ev, broadcaster))
+    assert result is None
+    assert captured == []
+    assert launched == []
