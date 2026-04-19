@@ -88,12 +88,22 @@ def step_for_trigger(trigger: str) -> DemoStep | None:
     trigger matches, and advance the pointer. Returns None if pointer
     is past the end OR the next step's trigger doesn't match — caller
     should fall through to the LLM path.
+
+    `voice` and `text` triggers are treated as equivalent — both
+    represent "any user input turn", and the demo should advance
+    regardless of which channel the crew used. event:* triggers stay
+    strict (they're explicit operator-fired actions).
     """
     global _current_idx
     if _current_idx >= len(DEMO_SCRIPT):
         return None
     step = DEMO_SCRIPT[_current_idx]
-    if step.trigger != trigger:
+    user_input = trigger in ("voice", "text")
+    step_user_input = step.trigger in ("voice", "text")
+    if user_input and step_user_input:
+        # Match — voice/text are interchangeable.
+        pass
+    elif step.trigger != trigger:
         return None
     _current_idx += 1
     return step

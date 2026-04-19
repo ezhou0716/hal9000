@@ -71,6 +71,45 @@ export default function HalVoice() {
     return attachVisualizer({ canvas, phaseRef, analyserRef });
   }, []);
 
+  // Pre-create the AudioContext at mount (allowed without a user
+  // gesture; just stays suspended). Without this the first Space
+  // press has to: (a) instantiate the AudioContext, (b) await
+  // ctx.resume(), (c) await getUserMedia, (d) await server thinking,
+  // (e) decode the recorded webm — all serially. Pre-init shaves the
+  // (a) cost off the critical path.
+  useEffect(() => {
+    if (!audioCtxRef.current && typeof window !== "undefined") {
+      try {
+        audioCtxRef.current = new AudioContext();
+      } catch {
+        /* SSR or a browser without WebAudio — fall through to the
+           lazy path the rest of the file already handles. */
+      }
+    }
+    // Resume the context on the very first user gesture (any key,
+    // any pointer down). Browsers auto-suspend until then. Doing it
+    // here, rather than waiting until the user presses Space and
+    // record-start awaits resume, removes ~50-150 ms from the first
+    // turn's perceived latency.
+    let resumed = false;
+    const earlyResume = () => {
+      if (resumed) return;
+      const ac = audioCtxRef.current;
+      if (!ac || ac.state !== "suspended") {
+        resumed = true;
+        return;
+      }
+      ac.resume().catch(() => {});
+      resumed = true;
+    };
+    window.addEventListener("keydown", earlyResume, { once: true });
+    window.addEventListener("pointerdown", earlyResume, { once: true });
+    return () => {
+      window.removeEventListener("keydown", earlyResume);
+      window.removeEventListener("pointerdown", earlyResume);
+    };
+  }, []);
+
   const stopMicStream = useCallback(() => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
